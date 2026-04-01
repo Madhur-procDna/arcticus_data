@@ -494,6 +494,43 @@ def _normalize_for_type_guard(sql: str) -> str:
     return _strip_sql_comments(sql).translate(_ASCII_QUOTE_TRANS)
 
 
+def _group_by_column_names_lower(select: exp.Select) -> set[str]:
+    """Lowercase column names appearing in GROUP BY (bare columns only)."""
+    group = select.args.get("group")
+    if not group:
+        return set()
+    names: set[str] = set()
+    for expr in group.expressions:
+        e = expr
+        while isinstance(e, exp.Alias):
+            e = e.this
+        if isinstance(e, exp.Column):
+            names.add(e.name.lower())
+    return names
+
+
+def _group_by_region_district_label_guard(tree: exp.Expression) -> None:
+    """User-facing aggregates by region/district must include *_name with *_id (matches prompt rules)."""
+    for sel in tree.find_all(exp.Select):
+        if isinstance(getattr(sel, "parent", None), exp.CTE):
+            continue
+        g = _group_by_column_names_lower(sel)
+        if not g:
+            continue
+        if "takeda_region_id" in g and "takeda_region_name" not in g:
+            _vprint("[sqlglot] REJECTED: GROUP BY takeda_region_id without takeda_region_name")
+            raise SQLValidationError(
+                "When grouping by region, include takeda_region_name alongside takeda_region_id "
+                "in both SELECT and GROUP BY."
+            )
+        if "takeda_district_id" in g and "takeda_district_name" not in g:
+            _vprint("[sqlglot] REJECTED: GROUP BY takeda_district_id without takeda_district_name")
+            raise SQLValidationError(
+                "When grouping by district, include takeda_district_name alongside takeda_district_id "
+                "in both SELECT and GROUP BY."
+            )
+
+
 def _numeric_metric_string_compare_guard(sql: str) -> None:
     """Reject comparisons like reach > 'high' or 'high' < reach (numeric vs non-numeric string)."""
     core = _normalize_for_type_guard(sql)
@@ -619,6 +656,7 @@ def validate_read_only_sql(sql: str) -> str:
       1c. Postgres interval guard (reject INTERVAL 'N quarter'); numeric metric vs string literal
       2. sqlglot parse
       3. Single-statement check
+      3b. GROUP BY takeda_region_id / takeda_district_id must include matching *_name
       4. AST walk for forbidden nodes
       5. FOR UPDATE / row-level lock check
       6. Root type check (Select or Union only)
@@ -683,6 +721,9 @@ def validate_read_only_sql(sql: str) -> str:
 
     tree = statements[0]
     _vprint(f"[sqlglot] parsed root: {type(tree).__name__}")
+
+    # Layer 3b: Region / district labels in GROUP BY (user-facing breakdowns)
+    _group_by_region_district_label_guard(tree)
 
     # Layer 4: AST walk — forbidden expression types
     forbidden = _forbidden_expression_types()

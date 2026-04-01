@@ -80,6 +80,8 @@
 #   no_of_calls excludes ancillary calls — only use it if the user explicitly asks to exclude ancillary.
 # - For reach and frequency, use the reach and frequency columns directly from rep_activity.
 # - For call attainment, use call_attainment column directly.
+# - MANDATORY: Any SELECT that groups by takeda_region_id MUST also SELECT and GROUP BY takeda_region_name
+#   (same for takeda_district_id + takeda_district_name). Id-only region/district outputs are invalid.
 
 # IMPORTANT DATA QUALITY RULES:
 # - Table public.rep_activity contains 490 rows where rep_id and rep_name are NULL
@@ -104,6 +106,9 @@
 # - Always GROUP BY rep_id AND rep_name together when grouping by rep.
 #   Never group by rep_name alone — two reps can share the same name.
 # - Always include rep_id in SELECT when grouping by rep.
+# - When grouping by region or district, include BOTH id and name from the schema in SELECT and GROUP BY
+#   (takeda_region_id + takeda_region_name; takeda_district_id + takeda_district_name) so results are
+#   human-readable — not id-only columns.
 # - Postgres is case-sensitive for quoted identifiers. If a table or column name uses
 #   uppercase or mixed case in the schema, you MUST double-quote it in SQL
 #   (e.g., "DISTRICT", "takeda_district_id").
@@ -127,6 +132,9 @@
 # - Postgres does NOT accept INTERVAL '1 quarter' or INTERVAL 'N quarter' / 'N quarters'.
 #   For a calendar quarter use INTERVAL '3 months' with explicit date bounds, or date_trunc('quarter', ...).
 # {period_type_rule}
+# - Period code vs calendar: "M1"…"M6" / "in M2" / CR6M refer to period_type on rep_activity, not calendar
+#   month offsets. Use UPPER(TRIM(period_type)) = 'M2'. Use INTERVAL / "last month" recipes only when the
+#   user clearly means a calendar window ("last month", "month before last", "two months ago").
 # --- GRAIN AND DOUBLE COUNTING ---
 # - The grain of rep_activity is ONE ROW PER REP PER HCP PER PERIOD.
 #   no_of_calls_tot = calls made by that rep to that specific HCP in that period.
@@ -205,12 +213,11 @@
 #     GROUP BY rep_id, rep_name
 #     Always include rep_id in SELECT.
 # - When the user says "by team" or "by rep team":
-#     GROUP BY takeda_district_id
-#     Also include district name column if available in schema.
+#     GROUP BY takeda_district_id, takeda_district_name (both in SELECT).
 # - When the user says "by district":
-#     GROUP BY takeda_district_id
+#     GROUP BY takeda_district_id, takeda_district_name (both in SELECT).
 # - When the user says "by region":
-#     GROUP BY takeda_region_id
+#     GROUP BY takeda_region_id, takeda_region_name (both in SELECT). Do not return region id only.
 # - When the user says "by area" or "by territory":
 #     GROUP BY takeda_district_id (default to district if territory not in schema)
 # - When the user says "by indication" or "by indication lean":
@@ -224,20 +231,26 @@
 # - NEVER default to a grand total when the user specifies a grouping dimension.
 #   Always match the grouping level to the user's exact wording.
 
-#   - "by rep team" ALWAYS means GROUP BY takeda_district_id. 
+#   - "by rep team" ALWAYS means GROUP BY takeda_district_id AND takeda_district_name (both in SELECT).
 #   NEVER return a single grand total when "by team" or "by rep team" is in the question.
 #   Example output should have one row per district, not one overall row.
-  
-#   Correct SQL pattern for "by rep team":
+#
+#   Correct SQL pattern for "email open rate by region":
+#     SELECT takeda_region_id, takeda_region_name,
+#            ROUND(SUM(COALESCE(email_open, 0))::numeric / NULLIF(SUM(COALESCE(email_sent, 0)), 0), 4) AS email_open_rate
+#     FROM public.rep_activity WHERE ... GROUP BY takeda_region_id, takeda_region_name ORDER BY email_open_rate DESC;
+#
+#   Correct SQL pattern for "by rep team" (email volumes):
 #     SELECT
 #         takeda_district_id,
+#         takeda_district_name,
 #         SUM(COALESCE(email_sent, 0)) AS total_emails_sent,
 #         SUM(COALESCE(email_open, 0)) AS total_emails_opened
 #     FROM public.rep_activity
 #     WHERE rep_id IS NOT NULL
 #       AND rep_name IS NOT NULL
 #       AND [period filter]
-#     GROUP BY takeda_district_id
+#     GROUP BY takeda_district_id, takeda_district_name
 #     ORDER BY total_emails_sent DESC
 #     LIMIT 200;
 
@@ -518,6 +531,7 @@ def build_text_to_sql_prompt(
   - Cumulative rolling period is: 'CR6M' (covers 6 months — avoid for single-period questions).
   - NEVER use 'Reporting', 'Monthly', 'monthly', or any value not in the list above.
   - When the user says "last month" or "most recent period", use the latest monthly period type (not CR6M).
+  - When the user says "M2", "in M2", "for M2", etc. and M2 is in the list above, filter period_type (e.g. UPPER(TRIM(period_type)) = 'M2'). NEVER map M2 to calendar INTERVAL / "month before last" — that is a different concept.
 """
     else:
         period_type_rule = """- Do not assume values for period_type. Only filter on period_type if the user
@@ -547,6 +561,8 @@ Follow these rules:
   no_of_calls excludes ancillary calls — only use it if the user explicitly asks to exclude ancillary.
 - For reach and frequency, use the reach and frequency columns directly from rep_activity.
 - For call attainment, use call_attainment column directly.
+- MANDATORY: Any SELECT that groups by takeda_region_id MUST also SELECT and GROUP BY takeda_region_name
+  (same for takeda_district_id + takeda_district_name). Id-only region/district outputs are invalid.
 
 IMPORTANT DATA QUALITY RULES:
 - Table public.rep_activity contains 490 rows where rep_id and rep_name are NULL
@@ -571,6 +587,9 @@ IMPORTANT DATA QUALITY RULES:
 - Always GROUP BY rep_id AND rep_name together when grouping by rep.
   Never group by rep_name alone — two reps can share the same name.
 - Always include rep_id in SELECT when grouping by rep.
+- When grouping by region or district, include BOTH id and name from the schema in SELECT and GROUP BY
+  (takeda_region_id + takeda_region_name; takeda_district_id + takeda_district_name) so outputs are
+  human-readable — not id-only columns.
 - Postgres is case-sensitive for quoted identifiers. If a table or column name uses
   uppercase or mixed case in the schema, you MUST double-quote it in SQL
   (e.g., "DISTRICT", "takeda_district_id").
@@ -594,6 +613,9 @@ IMPORTANT DATA QUALITY RULES:
 - Postgres does NOT accept INTERVAL '1 quarter' or INTERVAL 'N quarter' / 'N quarters'.
   For a calendar quarter use INTERVAL '3 months' with explicit date bounds, or date_trunc('quarter', ...).
 {period_type_rule}
+- Period code vs calendar: "M1"…"M6", "in M2", "for M2", or CR6M refer to period_type on rep_activity, not calendar
+  month offsets. Filter e.g. UPPER(TRIM(period_type)) = 'M2'. Use INTERVAL / "last month" recipes only when the
+  user clearly means a calendar window ("last month", "month before last", "two months ago").
 --- GRAIN AND DOUBLE COUNTING ---
 - The grain of rep_activity is ONE ROW PER REP PER HCP PER PERIOD.
   no_of_calls_tot = calls made by that rep to that specific HCP in that period.
@@ -672,12 +694,11 @@ IMPORTANT DATA QUALITY RULES:
     GROUP BY rep_id, rep_name
     Always include rep_id in SELECT.
 - When the user says "by team" or "by rep team":
-    GROUP BY takeda_district_id
-    Also include district name column if available in schema.
+    GROUP BY takeda_district_id, takeda_district_name (both in SELECT).
 - When the user says "by district":
-    GROUP BY takeda_district_id
+    GROUP BY takeda_district_id, takeda_district_name (both in SELECT).
 - When the user says "by region":
-    GROUP BY takeda_region_id
+    GROUP BY takeda_region_id, takeda_region_name (both in SELECT). Do not return region id only.
 - When the user says "by area" or "by territory":
     GROUP BY takeda_district_id (default to district if territory not in schema)
 - When the user says "by indication" or "by indication lean":
@@ -691,20 +712,34 @@ IMPORTANT DATA QUALITY RULES:
 - NEVER default to a grand total when the user specifies a grouping dimension.
   Always match the grouping level to the user's exact wording.
 
-  - "by rep team" ALWAYS means GROUP BY takeda_district_id.
+  - "by rep team" ALWAYS means GROUP BY takeda_district_id AND takeda_district_name (both in SELECT).
   NEVER return a single grand total when "by team" or "by rep team" is in the question.
   Example output should have one row per district, not one overall row.
 
-  Correct SQL pattern for "by rep team":
+  Correct SQL pattern for "email open rate by region" (ENTYVIO, M3, target HCPs):
+    SELECT
+        takeda_region_id,
+        takeda_region_name,
+        ROUND(SUM(COALESCE(email_open, 0))::numeric / NULLIF(SUM(COALESCE(email_sent, 0)), 0), 4) AS email_open_rate
+    FROM public.rep_activity
+    WHERE rep_id IS NOT NULL AND rep_name IS NOT NULL
+      AND target_flag = 'Y'
+      AND UPPER(TRIM(brand_name)) = 'ENTYVIO'
+      AND UPPER(TRIM(period_type)) = 'M3'
+    GROUP BY takeda_region_id, takeda_region_name
+    ORDER BY email_open_rate DESC;
+
+  Correct SQL pattern for "by rep team" (email volumes):
     SELECT
         takeda_district_id,
+        takeda_district_name,
         SUM(COALESCE(email_sent, 0)) AS total_emails_sent,
         SUM(COALESCE(email_open, 0)) AS total_emails_opened
     FROM public.rep_activity
     WHERE rep_id IS NOT NULL
       AND rep_name IS NOT NULL
       AND [period filter]
-    GROUP BY takeda_district_id
+    GROUP BY takeda_district_id, takeda_district_name
     ORDER BY total_emails_sent DESC
     LIMIT 200;
 
