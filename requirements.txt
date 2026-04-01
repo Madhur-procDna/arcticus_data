@@ -1,0 +1,6 @@
+psycopg2-binary
+faiss-cpu
+numpy
+redis>=5.0.0
+sqlglot>=24.0.0
+langsmith>=0.1.0

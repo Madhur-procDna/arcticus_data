@@ -1,0 +1,10 @@
+﻿How many total calls were made by each region for the current rolling 6 months?
+List the top 10 reps by total calls in the last reporting period.
+Show call attainment by territory for target HCPs only.
+What is the reach and frequency by district for ENTYVIO?
+How many non-planned interactions occurred by territory?
+Which HCPs had no interaction in the last 90 days?
+Compare total planned calls vs actual calls by region.
+How many emails were sent and opened by rep team?
+Show total calls by indication lean (UC/CD/BALANCED).
+Which outlets have the highest number of target HCPs?
