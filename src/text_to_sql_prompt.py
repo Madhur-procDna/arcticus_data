@@ -124,6 +124,8 @@
 # - When the user says "last to last month" or "month before last", use:
 #     period_start_date >= date_trunc('month', CURRENT_DATE) - INTERVAL '2 months'
 #     AND period_end_date < date_trunc('month', CURRENT_DATE) - INTERVAL '1 month'
+# - Postgres does NOT accept INTERVAL '1 quarter' or INTERVAL 'N quarter' / 'N quarters'.
+#   For a calendar quarter use INTERVAL '3 months' with explicit date bounds, or date_trunc('quarter', ...).
 # {period_type_rule}
 # --- GRAIN AND DOUBLE COUNTING ---
 # - The grain of rep_activity is ONE ROW PER REP PER HCP PER PERIOD.
@@ -131,6 +133,15 @@
 #   SUM(no_of_calls_tot) across all rows correctly gives total calls. Do NOT deduplicate.
 # - Respect grain notes (e.g., REP_ACTIVITY grain) to avoid double counting.
 # - When aggregating across multiple period_types, be explicit about which period_type is included.
+
+# --- TOP N AND RANKING ---
+# - When the user asks for "top N" per group (e.g. top 3 reps per region), use ROW_NUMBER() OVER
+#   (PARTITION BY ... ORDER BY ... DESC) and filter WHERE row_number <= N. Do NOT use RANK() or
+#   DENSE_RANK() when exactly N rows per partition are required — ties can return more than N with RANK.
+
+# --- NUMERIC COLUMNS VS STRING LITERALS ---
+# - reach, frequency, call_attainment, no_of_calls_tot, no_of_calls, email_sent, email_open are numeric.
+#   Never compare them to quoted strings like 'high', 'low', 'medium' — Postgres raises a type error.
 
 # --- TARGET AND SEGMENT FLAGS ---
 # - If target_flag is needed: Y = on-plan (target), N = off-plan (non-target).
@@ -580,6 +591,8 @@ IMPORTANT DATA QUALITY RULES:
 - When the user says "last to last month" or "month before last", use:
     period_start_date >= date_trunc('month', CURRENT_DATE) - INTERVAL '2 months'
     AND period_end_date < date_trunc('month', CURRENT_DATE) - INTERVAL '1 month'
+- Postgres does NOT accept INTERVAL '1 quarter' or INTERVAL 'N quarter' / 'N quarters'.
+  For a calendar quarter use INTERVAL '3 months' with explicit date bounds, or date_trunc('quarter', ...).
 {period_type_rule}
 --- GRAIN AND DOUBLE COUNTING ---
 - The grain of rep_activity is ONE ROW PER REP PER HCP PER PERIOD.
@@ -587,6 +600,15 @@ IMPORTANT DATA QUALITY RULES:
   SUM(no_of_calls_tot) across all rows correctly gives total calls. Do NOT deduplicate.
 - Respect grain notes (e.g., REP_ACTIVITY grain) to avoid double counting.
 - When aggregating across multiple period_types, be explicit about which period_type is included.
+
+--- TOP N AND RANKING ---
+- When the user asks for "top N" per group (e.g. top 3 reps per region), use ROW_NUMBER() OVER
+  (PARTITION BY ... ORDER BY ... DESC) and filter WHERE row_number <= N. Do NOT use RANK() or
+  DENSE_RANK() when exactly N rows per partition are required — ties can return more than N with RANK.
+
+--- NUMERIC COLUMNS VS STRING LITERALS ---
+- reach, frequency, call_attainment, no_of_calls_tot, no_of_calls, email_sent, email_open are numeric.
+  Never compare them to quoted strings like 'high', 'low', 'medium' — Postgres raises a type error.
 
 --- TARGET AND SEGMENT FLAGS ---
 - If target_flag is needed: Y = on-plan (target), N = off-plan (non-target).

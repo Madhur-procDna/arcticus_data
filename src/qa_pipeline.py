@@ -519,7 +519,7 @@ from postgres_runner import run_query
 from redis_cache import get_cached_pipeline, is_time_volatile_question, set_cached_pipeline
 from schema_introspect import build_schema_context, get_schema_metadata
 from schema_retrieval import retrieve_schema_context
-from sql_validate import SQLValidationError, validate_read_only_sql, validation_verbose_enabled
+from sql_validate import SQLValidationError, validate_read_only_sql
 from retry_utils import azure_retry
 
 logger = logging.getLogger(__name__)
@@ -987,24 +987,26 @@ def _run_question_pipeline_chained(
     if cache_on:
         cached = _get_cached(question, schema_filter)
         if cached is not None:
-            print("\n(cache hit)\n")
-            if validation_verbose_enabled():
-                print(
-                    "[sqlglot] skipped (cache hit -- SQL was validated when this entry was stored)",
-                    file=sys.stderr,
+            try:
+                validated_sql = validate_read_only_sql(cached["sql"])
+            except SQLValidationError as e:
+                # Stale entries from before stricter guards, or quotes/order the regex missed earlier.
+                print(f"\n(cache entry failed current SQL validation — regenerating)\n{e}\n")
+                cached = None
+            else:
+                print("\n(cache hit)\n")
+                print("\nGenerated SQL:\n")
+                print(validated_sql)
+                print("\nRows returned:", cached.get("row_count", 0))
+                print("\nAnswer:\n")
+                print(cached["answer"])
+                return _pipeline_turn_trace_output(
+                    question=question,
+                    sql=validated_sql,
+                    row_count=int(cached.get("row_count", 0)),
+                    answer=cached["answer"],
+                    cache_hit=True,
                 )
-            print("\nGenerated SQL:\n")
-            print(cached["sql"])
-            print("\nRows returned:", cached.get("row_count", 0))
-            print("\nAnswer:\n")
-            print(cached["answer"])
-            return _pipeline_turn_trace_output(
-                question=question,
-                sql=cached["sql"],
-                row_count=int(cached.get("row_count", 0)),
-                answer=cached["answer"],
-                cache_hit=True,
-            )
 
     conv_block = (
         conversation.format_for_prompt()

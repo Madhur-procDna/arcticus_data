@@ -449,6 +449,69 @@ def _incomplete_sql_guard(sql: str) -> None:
         )
 
 
+def _postgres_interval_guard(sql: str) -> None:
+    """Postgres does not support INTERVAL '... quarter' — use INTERVAL '3 months' (or date_trunc)."""
+    t = sql.strip()
+    if re.search(r"INTERVAL\s+['\"]1\s+quarter['\"]", t, re.IGNORECASE):
+        _vprint("[sqlglot] REJECTED: INTERVAL '1 quarter' is invalid in Postgres.")
+        raise SQLValidationError(
+            "Postgres does not support INTERVAL '1 quarter'. Use INTERVAL '3 months', or "
+            "date_trunc('quarter', ...) with explicit bounds."
+        )
+    if re.search(r"INTERVAL\s+['\"]\d+\s+quarters?['\"]", t, re.IGNORECASE):
+        _vprint("[sqlglot] REJECTED: INTERVAL 'N quarter(s)' is invalid in Postgres.")
+        raise SQLValidationError(
+            "Postgres does not support quarter units in INTERVAL literals. "
+            "Use months (e.g. 3 months per quarter) or date_trunc('quarter', ...)."
+        )
+
+
+# Metric columns: comparing to arbitrary string literals causes type errors at runtime.
+_METRIC_COLS = "reach|frequency|call_attainment|no_of_calls_tot|no_of_calls|email_sent|email_open"
+_NUMERIC_METRIC_PATTERN = re.compile(
+    rf"(?i)(?P<col>\"(?:{_METRIC_COLS})\"|\b(?:{_METRIC_COLS})\b)"
+    rf"\s*(?:=|<>|!=|<|>|<=|>=)\s*(?:E)?'(?P<lit>[^']*)'"
+)
+# Reversed: WHERE 'high' < reach (same type bug, forward-only regex missed it)
+_NUMERIC_METRIC_PATTERN_REV = re.compile(
+    rf"(?i)(?:E)?'(?P<lit>[^']*)'\s*(?:=|<>|!=|<|>|<=|>=)\s*"
+    rf"(?P<col>\"(?:{_METRIC_COLS})\"|\b(?:{_METRIC_COLS})\b)"
+)
+
+_ASCII_QUOTE_TRANS = str.maketrans(
+    {
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u00a0": " ",
+    }
+)
+
+
+def _normalize_for_type_guard(sql: str) -> str:
+    """Map curly quotes to ASCII so patterns match LLM / editor output."""
+    return _strip_sql_comments(sql).translate(_ASCII_QUOTE_TRANS)
+
+
+def _numeric_metric_string_compare_guard(sql: str) -> None:
+    """Reject comparisons like reach > 'high' or 'high' < reach (numeric vs non-numeric string)."""
+    core = _normalize_for_type_guard(sql)
+    for pattern in (_NUMERIC_METRIC_PATTERN, _NUMERIC_METRIC_PATTERN_REV):
+        for m in pattern.finditer(core):
+            lit = (m.group("lit") or "").strip()
+            if re.fullmatch(r"-?\d+(\.\d+)?", lit):
+                continue
+            col = m.group("col").strip()
+            _vprint(
+                f"[sqlglot] REJECTED: metric column compared to non-numeric string ({col} ... '{lit}')."
+            )
+            raise SQLValidationError(
+                f"Invalid comparison: `{col}` is numeric — do not compare to string literal '{lit}'. "
+                "Use numeric thresholds (e.g. reach > 0, call_attainment >= 80) or COALESCE(...,0)."
+            )
+
+
 def _hard_block_check(sql: str) -> None:
     """Layer 1: Reject blocked SQL keywords before any parsing.
 
@@ -553,6 +616,7 @@ def validate_read_only_sql(sql: str) -> str:
       1. Hard keyword block  (fastest — no parsing needed; EXPLAIN now blocked)
       1b. Incomplete SQL guard (trailing comma, unbalanced parens, dangling keywords,
           outer SELECT missing FROM — catches truncated LLM output)
+      1c. Postgres interval guard (reject INTERVAL 'N quarter'); numeric metric vs string literal
       2. sqlglot parse
       3. Single-statement check
       4. AST walk for forbidden nodes
@@ -572,6 +636,10 @@ def validate_read_only_sql(sql: str) -> str:
 
     # ── Layer 1b: Obvious truncation / imbalance (before sqlglot) ───────────
     _incomplete_sql_guard(sql)
+
+    # ── Layer 1c: Postgres interval + numeric vs string heuristics ───────────
+    _postgres_interval_guard(sql)
+    _numeric_metric_string_compare_guard(sql)
 
     # ── Layers 2–7: sqlglot AST validation ────────────────────────────────
     if sqlglot is None or exp is None:
