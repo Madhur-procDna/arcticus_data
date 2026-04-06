@@ -4,14 +4,23 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 from embedding_utils import get_embeddings
 from schema_introspect import get_schema_metadata, get_fk_relationships, quote_ident
+from takeda_schema import takeda_docs_and_relationships, takeda_only_mode
 
-DATA_DIR = Path("data")
+
+def _data_dir() -> Path:
+    """Directory for schema_index / schema_embeddings / FAISS (override with SCHEMA_DATA_DIR)."""
+    raw = (os.getenv("SCHEMA_DATA_DIR") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path("data")
 
 
 def _safe_suffix(schema: str | None) -> str:
@@ -21,15 +30,15 @@ def _safe_suffix(schema: str | None) -> str:
 
 
 def _index_path(schema: str | None) -> Path:
-    return DATA_DIR / f"schema_index{_safe_suffix(schema)}.json"
+    return _data_dir() / f"schema_index{_safe_suffix(schema)}.json"
 
 
 def _embed_path(schema: str | None) -> Path:
-    return DATA_DIR / f"schema_embeddings{_safe_suffix(schema)}.json"
+    return _data_dir() / f"schema_embeddings{_safe_suffix(schema)}.json"
 
 
 def _faiss_path(schema: str | None) -> Path:
-    return DATA_DIR / f"schema_faiss{_safe_suffix(schema)}.index"
+    return _data_dir() / f"schema_faiss{_safe_suffix(schema)}.index"
 
 
 def _try_import_faiss():
@@ -45,7 +54,6 @@ def _try_import_faiss():
 def _l2_normalize(vecs):
     faiss, np = _try_import_faiss()
     if np is None:
-        # Fallback normalization without numpy
         out = []
         for v in vecs:
             norm = math.sqrt(sum(x * x for x in v)) or 1.0
@@ -58,7 +66,25 @@ def _l2_normalize(vecs):
 
 
 def _ensure_data_dir() -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _data_dir().mkdir(parents=True, exist_ok=True)
+
+
+def _normalize_relationships(relationships: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """Support ERD-style {from,to,on} and legacy {left,right} fully-qualified column names."""
+    out: List[Dict[str, str]] = []
+    for r in relationships:
+        if not isinstance(r, dict):
+            continue
+        if r.get("left") and r.get("right"):
+            out.append({"left": str(r["left"]), "right": str(r["right"])})
+            continue
+        frm = r.get("from")
+        to_tbl = r.get("to")
+        on_col = r.get("on")
+        if frm and to_tbl and on_col:
+            c = str(on_col)
+            out.append({"left": f"{frm}.{c}", "right": f"{to_tbl}.{c}"})
+    return out
 
 
 def _format_table_entry(table: str, cols: List[Dict[str, str]]) -> str:
@@ -79,6 +105,9 @@ def _quote_fqn(fqn: str) -> str:
 
 
 def build_schema_docs(schema: str | None = None) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
+    if takeda_only_mode():
+        return takeda_docs_and_relationships()
+
     tables = get_schema_metadata(schema)
     relationships = get_fk_relationships(schema)
 
@@ -92,15 +121,70 @@ def build_schema_docs(schema: str | None = None) -> Tuple[List[Dict[str, str]], 
                 "text": f"Table: {entry}",
             }
         )
-    return docs, relationships
+
+    # Prepend Takeda ERD tables so retrieval stays aligned with ERD.md
+    # when DB is empty or schema introspection returns partial results.
+    takeda_docs, takeda_rels = takeda_docs_and_relationships()
+    seen = {d["id"] for d in docs}
+    merged_docs = [d for d in takeda_docs if d["id"] not in seen] + docs
+    rel_seen = {(r["left"], r["right"]) for r in relationships}
+    for r in takeda_rels:
+        key = (r["left"], r["right"])
+        if key not in rel_seen:
+            relationships.append(r)
+            rel_seen.add(key)
+    return merged_docs, relationships
+
+
+def _embeddings_auto_refresh_enabled() -> bool:
+    return (os.getenv("SCHEMA_EMBEDDINGS_AUTO") or "true").lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _schema_embeddings_stale(index_path: Path, embed_path: Path) -> bool:
+    """True if embeddings file is missing, older than index, or doc/vector counts differ."""
+    if not embed_path.is_file():
+        return True
+    try:
+        if index_path.stat().st_mtime > embed_path.stat().st_mtime:
+            return True
+    except OSError:
+        return True
+    try:
+        idx = json.loads(index_path.read_text(encoding="utf-8"))
+        emb = json.loads(embed_path.read_text(encoding="utf-8"))
+        n_docs = len(idx.get("docs", []))
+        n_vec = len(emb.get("embeddings", []))
+        if n_docs != n_vec:
+            return True
+    except Exception:
+        return True
+    return False
 
 
 def build_schema_index(schema: str | None = None, force: bool = False) -> None:
     index_path = _index_path(schema)
     embed_path = _embed_path(schema)
     faiss_path = _faiss_path(schema)
+
+    if (
+        not force
+        and index_path.is_file()
+        and _embeddings_auto_refresh_enabled()
+        and _schema_embeddings_stale(index_path, embed_path)
+    ):
+        print(
+            "[schema_retrieval] schema_index changed or embeddings out of sync — "
+            "refreshing schema_embeddings (+ FAISS)...",
+            file=sys.stderr,
+        )
+        rebuild_schema_embeddings_from_index(schema)
+
     if index_path.exists() and embed_path.exists() and not force:
-        # If FAISS is available but index missing, build it from existing embeddings.
         faiss, np = _try_import_faiss()
         if faiss is not None and np is not None and not faiss_path.exists():
             emb = json.loads(embed_path.read_text(encoding="utf-8"))
@@ -116,10 +200,72 @@ def build_schema_index(schema: str | None = None, force: bool = False) -> None:
     docs, relationships = build_schema_docs(schema)
     embeddings = get_embeddings([d["text"] for d in docs])
 
-    index_path.write_text(json.dumps({"docs": docs, "relationships": relationships}, indent=2), encoding="utf-8")
-    embed_path.write_text(json.dumps({"embeddings": embeddings}, indent=2), encoding="utf-8")
+    index_path.write_text(
+        json.dumps({"docs": docs, "relationships": relationships}, indent=2),
+        encoding="utf-8",
+    )
+    embed_path.write_text(
+        json.dumps({"embeddings": embeddings}, indent=2),
+        encoding="utf-8",
+    )
 
-    # Optional FAISS index
+    faiss, np = _try_import_faiss()
+    if faiss is not None and np is not None:
+        vecs = _l2_normalize(embeddings)
+        index = faiss.IndexFlatIP(vecs.shape[1])
+        index.add(vecs)
+        faiss.write_index(index, str(faiss_path))
+
+
+def rebuild_schema_embeddings_from_index(
+    schema: str | None = None,
+    *,
+    data_directory: Path | None = None,
+) -> None:
+    """Recompute schema_embeddings*.json (and FAISS) from an existing schema_index*.json.
+
+    Use after hand-editing docs[].text in schema_index.json so retrieval vectors match
+    the new text without rebuilding the index from Postgres.
+    Does not modify schema_index.json.
+    """
+    ddir = data_directory if data_directory is not None else _data_dir()
+    index_path = ddir / f"schema_index{_safe_suffix(schema)}.json"
+    embed_path = ddir / f"schema_embeddings{_safe_suffix(schema)}.json"
+    faiss_path = ddir / f"schema_faiss{_safe_suffix(schema)}.index"
+
+    if not index_path.is_file():
+        raise FileNotFoundError(
+            f"schema index not found: {index_path.resolve()}. "
+            "Run from the project folder where data/ lives, or pass data_directory=."
+        )
+
+    idx = json.loads(index_path.read_text(encoding="utf-8"))
+    docs = idx.get("docs", [])
+    if not docs:
+        raise ValueError(f"No docs in {index_path}")
+
+    texts: List[str] = []
+    for i, d in enumerate(docs):
+        t = d.get("text")
+        if not isinstance(t, str) or not t.strip():
+            raise ValueError(f"docs[{i}] must have non-empty string 'text' for embedding")
+        texts.append(t)
+
+    embeddings = get_embeddings(texts)
+    if len(embeddings) != len(docs):
+        raise RuntimeError(
+            f"Embedding API returned {len(embeddings)} vectors for {len(docs)} docs"
+        )
+
+    ddir.mkdir(parents=True, exist_ok=True)
+    embed_path.write_text(
+        json.dumps({"embeddings": embeddings}, indent=2),
+        encoding="utf-8",
+    )
+
+    if faiss_path.is_file():
+        faiss_path.unlink(missing_ok=True)
+
     faiss, np = _try_import_faiss()
     if faiss is not None and np is not None:
         vecs = _l2_normalize(embeddings)
@@ -186,7 +332,9 @@ def _format_retrieval_context(
     return "\n".join(lines), confidence, selected_tables
 
 
-def _load_index(schema: str | None) -> Tuple[List[Dict[str, str]], List[List[float]], List[Dict[str, str]]]:
+def _load_index(
+    schema: str | None,
+) -> Tuple[List[Dict[str, str]], List[List[float]], List[Dict[str, str]]]:
     index_path = _index_path(schema)
     embed_path = _embed_path(schema)
     if not index_path.exists() or not embed_path.exists():
@@ -196,7 +344,7 @@ def _load_index(schema: str | None) -> Tuple[List[Dict[str, str]], List[List[flo
     emb = json.loads(embed_path.read_text(encoding="utf-8"))
 
     docs = idx.get("docs", [])
-    relationships = idx.get("relationships", [])
+    relationships = _normalize_relationships(idx.get("relationships", []))
     embeddings = emb.get("embeddings", [])
     return docs, embeddings, relationships
 
@@ -234,7 +382,56 @@ def retrieve_schema_context(
                 continue
             top.append((float(score), docs[int(idx)]))
     else:
-        # No FAISS or no on-disk index: same ranking as normalized inner product, O(n tables).
         top = _retrieve_top_by_embedding(docs, embeddings, embed_text, top_k)
 
     return _format_retrieval_context(relationships, top, min_score)
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import argparse
+
+    from env_loader import load_application_dotenv
+
+    load_application_dotenv()
+
+    parser = argparse.ArgumentParser(description="Schema index and embeddings for text-to-SQL.")
+    parser.add_argument(
+        "--rebuild-embeddings-only",
+        action="store_true",
+        help="Recompute schema_embeddings*.json (+ FAISS) from existing schema_index*.json docs only.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Full rebuild from DB (same as build_schema_index(force=True)).",
+    )
+    parser.add_argument(
+        "--schema",
+        default=None,
+        help="Postgres schema suffix for schema_index_SCHEMA.json (optional).",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Directory containing schema_index.json (default: ./data relative to cwd).",
+    )
+    args = parser.parse_args()
+
+    if args.rebuild_embeddings_only:
+        rebuild_schema_embeddings_from_index(
+            args.schema,
+            data_directory=args.data_dir,
+        )
+        ddir = args.data_dir if args.data_dir is not None else _data_dir()
+        print(
+            "Updated embeddings:",
+            ddir / f"schema_embeddings{_safe_suffix(args.schema)}.json",
+        )
+    else:
+        build_schema_index(args.schema, force=args.force)
+        print("Built schema index + embeddings under", args.data_dir or _data_dir())

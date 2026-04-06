@@ -28,12 +28,14 @@ def _parse_dotenv_file(path: Path) -> dict[str, str]:
 def force_apply_azure_openai_from_dotenv() -> None:
     """Set Azure OpenAI-related env vars from project .env, overriding empty/wrong OS values.
 
-    Reads ``<project>/.env`` (parent of ``src/``), then ``src/.env``, then ``cwd/.env``.
+    Reads ``src/.env`` first, then ``<project>/.env`` (parent of ``src/``), then ``cwd/.env``.
     For each known alias, if the file defines a non-empty value, sets both common spellings
     in ``os.environ`` so Windows case-insensitive lookups resolve correctly.
     """
+    # Prefer src/.env first so it wins over a sparse or stale repo-root .env (which
+    # could set PGHOST etc. and prevent later files from filling missing PGPASSWORD).
     here = Path(__file__).resolve().parent
-    candidates = [here.parent / ".env", here / ".env", Path.cwd() / ".env"]
+    candidates = [here / ".env", here.parent / ".env", Path.cwd() / ".env"]
     seen: set[Path] = set()
     pairs = [
         ("AZURE_OPENAI_KEY", "azure_openai_key"),
@@ -42,7 +44,7 @@ def force_apply_azure_openai_from_dotenv() -> None:
         ("AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT", "embeddings_deployment"),
         ("AZURE_OPENAI_API_VERSION", "api_version"),
     ]
-    # First file wins per key (project root before cwd) so a stray cwd .env cannot override.
+    # First file in list wins per key (src before repo root) so local secrets take precedence.
     merged: dict[str, str] = {}
     for path in candidates:
         try:
@@ -70,12 +72,15 @@ def force_apply_azure_openai_from_dotenv() -> None:
 
 
 def load_application_dotenv() -> None:
-    """Set os.environ from the first existing .env among parent of src/, src/, cwd.
+    """Merge ``.env`` files into ``os.environ`` (only keys that are unset or blank).
 
-    Only fills keys that are missing or empty in the environment.
+    Order: ``src/.env``, parent ``DSA/.env``, ``cwd/.env`` — so ``DSA/src/.env`` wins
+    over a partial repo-root file for keys defined in both.
     """
+    # Prefer src/.env first so it wins over a sparse or stale repo-root .env (which
+    # could set PGHOST etc. and prevent later files from filling missing PGPASSWORD).
     here = Path(__file__).resolve().parent
-    candidates = [here.parent / ".env", here / ".env", Path.cwd() / ".env"]
+    candidates = [here / ".env", here.parent / ".env", Path.cwd() / ".env"]
     seen: set[Path] = set()
     for path in candidates:
         try:

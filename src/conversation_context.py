@@ -36,6 +36,7 @@ _METRIC_PATTERNS = {
     "call_attainment": r"\bcall.attainment\b|\battainment\b",
     "no_of_calls_tot": r"\btotal.calls?\b|\bcalls?\b",
     "no_of_calls":     r"\bactual.calls?\b",
+    "call_volume":     r"\bactivity\b|\binteractions?\b",
 }
 
 _PERIOD_PATTERNS = {

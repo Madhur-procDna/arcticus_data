@@ -174,16 +174,26 @@ class _SafeConfig(dict):
 
 def _db_config() -> _SafeConfig:
     load_application_dotenv()
-    host = _get_env_var("PGHOST", "pg_host")
-    dbname = _get_env_var("PGDATABASE", "pg_dbname")
-    user = _get_env_var("PGUSER", "pg_user")
-    password = _get_env_var("PGPASSWORD", "pg_password")
+    host = _get_env_var("PGHOST", "pg_host", "POSTGRES_HOST")
+    dbname = _get_env_var("PGDATABASE", "pg_dbname", "POSTGRES_DB")
+    user = _get_env_var("PGUSER", "pg_user", "POSTGRES_USER")
+    password = _get_env_var("PGPASSWORD", "pg_password", "POSTGRES_PASSWORD")
 
-    if not host or not dbname or not user or password is None or password == "":
+    missing: list[str] = []
+    if not host or (isinstance(host, str) and not host.strip()):
+        missing.append("PGHOST (or POSTGRES_HOST)")
+    if not dbname or (isinstance(dbname, str) and not dbname.strip()):
+        missing.append("PGDATABASE (or POSTGRES_DB)")
+    if not user or (isinstance(user, str) and not user.strip()):
+        missing.append("PGUSER (or POSTGRES_USER)")
+    if password is None or (isinstance(password, str) and not password.strip()):
+        missing.append("PGPASSWORD (or POSTGRES_PASSWORD)")
+    if missing:
         raise RuntimeError(
-            "Postgres env missing. Set PGHOST, PGDATABASE, PGUSER, PGPASSWORD in .env "
-            "(optional: PGPORT default 5432, POSTGRES_CONNECT_TIMEOUT, "
-            "POSTGRES_STATEMENT_TIMEOUT_MS, POSTGRES_MAX_ROWS)."
+            "Postgres env incomplete — empty or unset: "
+            + ", ".join(missing)
+            + ". Set them in DSA/src/.env (loaded before repo-root .env). "
+            "Note: PGDATABASE must not be left blank after '='."
         )
 
     connect_timeout = _env_int("POSTGRES_CONNECT_TIMEOUT", DEFAULT_CONNECT_TIMEOUT)

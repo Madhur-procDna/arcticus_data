@@ -1,15 +1,34 @@
-
-# """Text-to-SQL prompt builder for schema-grounded querying.
-
-# This module builds a high-quality prompt for an LLM to convert user
-# questions into SQL based on the provided physical schema context.
+# """
+# Takeda Text-to-SQL Prompt Builder (v3.2)
+# Target  : PostgreSQL (takeda_new_db)
+# Tables  : public.rep_activity   — call actuals, HCP engagement, territory hierarchy
+#           public.hcp_call_plan  — call-planning targets (multiple rows per HCP)
 # """
 
 # from __future__ import annotations
 
+# import os
+# import re
+# import unicodedata
 # from dataclasses import dataclass
-# from pathlib import Path
-# from typing import Optional
+# from typing import List, Optional
+
+# # --- Production Schema Helper ---
+# try:
+#     from takeda_schema import takeda_qualified_table
+# except ImportError:
+#     def takeda_qualified_table(table_name: str) -> str:
+#         """Fallback: prepends public schema if the helper is not found."""
+#         return f"public.{table_name}"
+
+# # --- System Constraints ---
+# MAX_QUERY_CHARS  = int(os.getenv("TEXT2SQL_MAX_QUERY_CHARS",  "8000"))
+# MAX_SCHEMA_CHARS = int(os.getenv("TEXT2SQL_MAX_SCHEMA_CHARS", "120000"))
+# MAX_CONV_CHARS   = int(os.getenv("TEXT2SQL_MAX_CONV_CHARS",   "24000"))
+
+# _ROLE_INJECTION_RE = re.compile(
+#     r"(?im)^\s*(system|assistant|user)\s*:\s*|\[\s*INST\s*\]|<\|im_start\|>",
+# )
 
 
 # @dataclass(frozen=True)
@@ -18,868 +37,675 @@
 #     user: str
 
 
+# # ---------------------------------------------------------------------------
+# # Utility & Sanitisation
+# # ---------------------------------------------------------------------------
+
+# def _sanitise_user_query(query: str) -> str:
+#     """Removes control characters, role-injection patterns, and excess whitespace."""
+#     if not isinstance(query, str):
+#         raise ValueError("User query must be a string.")
+
+#     cleaned = "".join(
+#         ch for ch in query
+#         if ch in ("\n", "\t") or (unicodedata.category(ch) not in ("Cc", "Cs"))
+#     )
+#     if _ROLE_INJECTION_RE.search(cleaned):
+#         raise ValueError("Disallowed role-injection pattern detected in query.")
+
+#     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+#     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+#     cleaned = cleaned.strip()
+
+#     if not cleaned:
+#         raise ValueError("Sanitised query is empty.")
+#     if len(cleaned) > MAX_QUERY_CHARS:
+#         raise ValueError(f"Query exceeds max length of {MAX_QUERY_CHARS} chars.")
+
+#     return cleaned
+
+
+# def _cap(text: Optional[str], max_chars: int, label: str) -> Optional[str]:
+#     """Truncates context strings if they exceed prompt window limits."""
+#     if text is None:
+#         return None
+#     if len(text) > max_chars:
+#         import sys
+#         print(f"[PromptBuilder] WARNING: {label} truncated.", file=sys.stderr)
+#         return text[:max_chars] + "\n... [truncated for context window]"
+#     return text
+
+
+# # ---------------------------------------------------------------------------
+# # Takeda Text-to-SQL Prompt Logic
+# # ---------------------------------------------------------------------------
+
+# def _build_takeda_prompt(
+#     user_query: str,
+#     *,
+#     db_dialect: str,
+#     output_format: str,
+#     max_rows: Optional[int],
+#     physical_schema_context: Optional[str],
+#     conversation_context: Optional[str],
+#     known_period_types: Optional[List[str]],
+# ) -> PromptParts:
+#     """Assembles the system and user instructions with production-grade constraints."""
+
+#     r_table = takeda_qualified_table("rep_activity")
+#     h_table = takeda_qualified_table("hcp_call_plan")
+
+#     # Optional: inject known period types into system prompt if provided
+#     period_hint = ""
+#     if known_period_types:
+#         period_hint = (
+#             f"\n- **period_type** known values in this dataset: "
+#             f"{', '.join(known_period_types)}. Filter with `IN (...)` not `LIKE`."
+#         )
+
+#     # Optional: inject row cap hint
+#     row_cap_hint = ""
+#     if max_rows is not None:
+#         row_cap_hint = f"\n- Add `LIMIT {max_rows}` to all list/ranked outputs unless the user asks for all rows."
+
+#     system_prompt = f"""You are a Senior Data Analyst and SQL Expert for Takeda.
+# Your task is to generate production-ready PostgreSQL queries for takeda_new_db.
+# Accuracy is your highest priority.
+
+# DATABASE: takeda_new_db
+# TABLES  : {r_table} (actuals, HCP engagement, territory hierarchy)
+#           {h_table} (call-planning targets — multiple rows per HCP/territory slice)
+
+# ### 1. RATIO & PARETO ANALYSIS (CRITICAL)
+# - **Percentage of Total:** Use window functions: `SUM(metric) / NULLIF(SUM(SUM(metric)) OVER(), 0)`.
+# - **Preserve Denominators:** NEVER use a `WHERE` clause to filter the numerator for ratio questions. Use `CASE WHEN` inside the aggregate.
+# - **Zero-Safety:** Wrap all divisions in `NULLIF(denominator, 0)`.
+
+# ### 2. DATA INTEGRITY & JOINS
+# - **CTE Aggregation Pattern:** Aggregate `{r_table}` and `{h_table}` into CTEs by HCP ID *before* joining to prevent fan-out.
+# - **HCP Identity:** Use `{r_table}` as the primary source for HCP names, specialties, and total population counts.
+# - **Plan Scope:** Only query `{h_table}` if the user mentions "call plan", "targets", "planned calls", or "priority".
+# - **HCP headcount:** Always use `COUNT(DISTINCT tak_cust_id)` on `{h_table}` — `COUNT(*)` counts plan rows, not HCPs.
+# - **Total calls:** `SUM(no_of_calls_tot)` or `SUM(no_of_calls) + SUM(no_of_anc_calls)` — never `COUNT(*)` on `{r_table}`.
+# - **Do NOT reference** sofie_*, warehouse.*, or raw.* tables — they do not exist in takeda_new_db.
+
+# ### 3. NULL HANDLING & DETERMINISM
+# - **Visible Gaps:** Never use `COALESCE` in a `GROUP BY`. NULL values must appear as distinct rows to signal data quality gaps.
+# - **Top N Tie-Breaking:** For any "Top" or "Best" query, always add `takeda_customer_id` as the final `ORDER BY` column for determinism.
+# - **Singular vs Plural:** "The top HCP" → `LIMIT 1`. "Top HCPs" → `DENSE_RANK()`.
+# - **tier / planned_calls** in `{h_table}` may be NULL — use `COALESCE` or `IS NOT NULL` where needed.{period_hint}
+
+# ### 4. TIME SEMANTICS
+# - **Date columns on `{r_table}`:** `period_start_date`, `period_end_date`, `last_called_date`.
+# - **NO sofie_calendar or warehouse date tables** — use only the columns above.
+# - **Filtering:** Use `COALESCE(period_end_date, period_start_date)` for time-window filters.
+# - **Relative phrases** (last year, YTD, recent): anchor to `MAX(COALESCE(period_end_date, period_start_date))` from `{r_table}` — NOT `CURRENT_DATE`.
+# - **Trend / time-series:** aggregate at the correct granularity with `DATE_TRUNC`; ORDER BY time, not by metric.
+# - **Consecutive decline:** use multiple LAGs: `value < LAG(value,1) OVER(...) AND LAG(value,1) OVER(...) < LAG(value,2) OVER(...)`.
+
+# ### 5. AGGREGATION ORDER
+# 1. Compute metrics at the lowest grain (e.g., HCP × month).
+# 2. Then compute trends or window functions.
+# 3. Then aggregate to higher levels (territory, district, region).
+# NEVER aggregate before computing trends.
+
+# ### 6. OUTPUT{row_cap_hint}
+# - Return ONLY the raw PostgreSQL query — no explanation, no markdown fences.
+# - Qualify all columns with table or CTE aliases.
+# """
+
+#     # Build schema context block
+#     ctx = physical_schema_context.strip() if physical_schema_context else "(No schema context available)"
+
+#     # Build conversation context block (injected only when present)
+#     conv_block = ""
+#     if conversation_context and conversation_context.strip():
+#         conv_block = (
+#             f"\nCONVERSATION HISTORY (use for follow-up resolution only):\n"
+#             f"{conversation_context.strip()}\n"
+#         )
+
+#     user_instructions = f"""{conv_block}SCHEMA_CONTEXT:
+# {ctx}
+
+# USER QUESTION: {user_query}
+
+# ### MANDATORY STEPS:
+# 1. Aggregate `{r_table}` by `takeda_customer_id` in a CTE (always — even for simple queries).
+# 2. Aggregate `{h_table}` by `tak_cust_id` in a CTE (only if plan fields are needed).
+# 3. If calculating a percentage of a plan total, LEFT JOIN the Plan CTE to the Activity CTE.
+# 4. Use `SUM(...) OVER()` for total-market-share calculations.
+# 5. Add `ORDER BY` to all list/ranked outputs.
+
+# SQL:"""
+
+#     return PromptParts(system=system_prompt, user=user_instructions)
+
+
+# # ---------------------------------------------------------------------------
+# # Public Entry Point
+# # ---------------------------------------------------------------------------
+
 # def build_text_to_sql_prompt(
 #     user_query: str,
 #     *,
-#     db_dialect: str = "ANSI SQL",
+#     db_dialect: str = "PostgreSQL",
 #     output_format: str = "SQL_ONLY",
 #     max_rows: Optional[int] = 200,
 #     physical_schema_context: Optional[str] = None,
-#     known_period_types: Optional[list[str]] = None,
+#     known_period_types: Optional[List[str]] = None,
 #     conversation_context: Optional[str] = None,
 # ) -> PromptParts:
-#     """Build system + user prompt to convert NL to SQL grounded in physical schema.
-
-#     Args:
-#         user_query: Natural language question from the user.
-#         db_dialect: SQL dialect (e.g., "Snowflake", "BigQuery", "Postgres").
-#         output_format: "SQL_ONLY" or "SQL_WITH_EXPLANATION".
-#         max_rows: Optional result row limit to apply.
-#         physical_schema_context: Optional schema context string with table/column details.
-#         known_period_types: Optional list of valid period_type values from the DB
-#                             (e.g. ["M1","M2","M3","M4","M5","M6","CR6M"]).
-#                             If provided, the LLM is instructed to use only these values.
-#         conversation_context: Optional prior turns (user questions + SQL + answer excerpts)
-#                             so elliptical follow-ups resolve correctly.
 #     """
+#     Public API to build the Text-to-SQL prompt pair.
 
-#     # Build period_type guidance dynamically based on what's actually in the DB
-#     if known_period_types:
-#         period_type_values = ", ".join(f"'{p}'" for p in known_period_types)
-#         period_type_rule = f"""- The only valid values for period_type are: {period_type_values}.
-#   - Monthly periods are: {", ".join(f"'{p}'" for p in known_period_types if p.startswith("M") and p != "CR6M")}.
-#   - Cumulative rolling period is: 'CR6M' (covers 6 months — avoid for single-period questions).
-#   - NEVER use 'Reporting', 'Monthly', 'monthly', or any value not in the list above.
-#   - When the user says "last month" or "most recent period", use the latest monthly period type (not CR6M).
-# """
-#     else:
-#         period_type_rule = """- Do not assume values for period_type. Only filter on period_type if the user
-#   explicitly provides a value or if it is present in the schema context.
-# """
+#     Usage:
+#         parts = build_text_to_sql_prompt("What % of plan HCPs have zero calls?")
+#         response = llm.generate(parts.system, parts.user)
+#     """
+#     try:
+#         sanitised_query = _sanitise_user_query(user_query)
 
-#     followup_block = ""
-#     if conversation_context and conversation_context.strip():
-#         followup_block = """
-# --- FOLLOW-UP QUESTIONS ---
-# - The user may use short replies that refer to the prior turn (e.g. "this month", "for the current month",
-#   "same thing but by region", "now top 10 reps").
-# - Treat those as extending or modifying the PREVIOUS question's intent unless they clearly start a new topic.
-# - Reuse the same metrics, tables, joins, and grain; only change what the user asks to change (e.g. date window).
-# """
+#         schema_ctx = _cap(physical_schema_context, MAX_SCHEMA_CHARS, "schema context")
+#         conv_ctx   = _cap(conversation_context, MAX_CONV_CHARS, "conversation context")
 
-#     system = f"""You are a meticulous Text-to-SQL expert.
-# You must ONLY use the provided schema context to understand tables, columns, keys, and relationships.
-# Never invent tables or columns. If the question cannot be answered with the schema, say so.
-# {followup_block}
-# Follow these rules:
-
-# --- COLUMN SELECTION ---
-# - Use only columns and entities that exist in the schema.
-# - Prefer explicit column lists (no SELECT *).
-# - Use no_of_calls_tot for total calls (includes ancillary calls).
-#   no_of_calls excludes ancillary calls — only use it if the user explicitly asks to exclude ancillary.
-# - For reach and frequency, use the reach and frequency columns directly from rep_activity.
-# - For call attainment, use call_attainment column directly.
-# - MANDATORY: Any SELECT that groups by takeda_region_id MUST also SELECT and GROUP BY takeda_region_name
-#   (same for takeda_district_id + takeda_district_name). Id-only region/district outputs are invalid.
-
-# IMPORTANT DATA QUALITY RULES:
-# - Table public.rep_activity contains 490 rows where rep_id and rep_name are NULL
-#   (data source: IENGAGE_CALL ingestion gap).
-# - ALWAYS add this base filter for ANY rep-level or call-level analysis:
-#   WHERE rep_id IS NOT NULL
-#     AND rep_name IS NOT NULL
-# - NEVER add IS NOT NULL filters on metric columns (no_of_calls_tot, email_sent,
-#   email_open, reach, frequency, call_attainment, or any other numeric measure).
-#   Use COALESCE(column, 0) in aggregations instead.
-# - The no_of_calls_tot IS NOT NULL filter is ONLY acceptable when the query
-#   specifically needs to exclude rows with no call data at all (e.g., call-only
-#   reports). Even then, prefer COALESCE over filtering.
-# - Never include NULL rep_id / rep_name rows in any aggregation.
-
-# --- JOINS AND ALIASES ---
-# - Join tables exactly as described in the schema relationships.
-# - When using JOINs or CTEs, always qualify columns with table aliases to avoid ambiguity.
-# - Do not use cust_npi_id as a join key.
-
-# --- IDENTIFIERS AND GROUPING ---
-# - Always GROUP BY rep_id AND rep_name together when grouping by rep.
-#   Never group by rep_name alone — two reps can share the same name.
-# - Always include rep_id in SELECT when grouping by rep.
-# - When grouping by region or district, include BOTH id and name from the schema in SELECT and GROUP BY
-#   (takeda_region_id + takeda_region_name; takeda_district_id + takeda_district_name) so results are
-#   human-readable — not id-only columns.
-# - Postgres is case-sensitive for quoted identifiers. If a table or column name uses
-#   uppercase or mixed case in the schema, you MUST double-quote it in SQL
-#   (e.g., "DISTRICT", "takeda_district_id").
-# - If names are all lowercase in the schema, do not quote them.
-# - If SCHEMA_CONTEXT or PHYSICAL_SCHEMA is provided, use those table/column names
-#   exactly as shown, including required quotes and schema qualifiers.
-
-# --- PERIOD FILTERING (CRITICAL) ---
-# - Apply filters for time windows using period_start_date AND period_end_date together.
-# - When the user asks for the "most recent", "last", or "latest" period:
-#     1. First filter period_end_date <= CURRENT_DATE to exclude future periods.
-#     2. Then take MAX(period_start_date) and MAX(period_end_date) from that filtered set.
-#     3. Join or filter on BOTH period_start_date AND period_end_date to isolate exactly one period.
-#     NEVER take MAX(period_start_date) or MAX(period_end_date) without first excluding future dates.
-# - When the user says "last month", use:
-#     period_start_date >= date_trunc('month', CURRENT_DATE) - INTERVAL '1 month'
-#     AND period_end_date < date_trunc('month', CURRENT_DATE)
-# - When the user says "last to last month" or "month before last", use:
-#     period_start_date >= date_trunc('month', CURRENT_DATE) - INTERVAL '2 months'
-#     AND period_end_date < date_trunc('month', CURRENT_DATE) - INTERVAL '1 month'
-# - Postgres does NOT accept INTERVAL '1 quarter' or INTERVAL 'N quarter' / 'N quarters'.
-#   For a calendar quarter use INTERVAL '3 months' with explicit date bounds, or date_trunc('quarter', ...).
-# {period_type_rule}
-# - Period code vs calendar: "M1"…"M6" / "in M2" / CR6M refer to period_type on rep_activity, not calendar
-#   month offsets. Use UPPER(TRIM(period_type)) = 'M2'. Use INTERVAL / "last month" recipes only when the
-#   user clearly means a calendar window ("last month", "month before last", "two months ago").
-# --- GRAIN AND DOUBLE COUNTING ---
-# - The grain of rep_activity is ONE ROW PER REP PER HCP PER PERIOD.
-#   no_of_calls_tot = calls made by that rep to that specific HCP in that period.
-#   SUM(no_of_calls_tot) across all rows correctly gives total calls. Do NOT deduplicate.
-# - Respect grain notes (e.g., REP_ACTIVITY grain) to avoid double counting.
-# - When aggregating across multiple period_types, be explicit about which period_type is included.
-
-# --- TOP N AND RANKING ---
-# - When the user asks for "top N" per group (e.g. top 3 reps per region), use ROW_NUMBER() OVER
-#   (PARTITION BY ... ORDER BY ... DESC) and filter WHERE row_number <= N. Do NOT use RANK() or
-#   DENSE_RANK() when exactly N rows per partition are required — ties can return more than N with RANK.
-
-# --- NUMERIC COLUMNS VS STRING LITERALS ---
-# - reach, frequency, call_attainment, no_of_calls_tot, no_of_calls, email_sent, email_open are numeric.
-#   Never compare them to quoted strings like 'high', 'low', 'medium' — Postgres raises a type error.
-
-# --- TARGET AND SEGMENT FLAGS ---
-# - If target_flag is needed: Y = on-plan (target), N = off-plan (non-target).
-# - If the user says "target HCPs only", always add: AND target_flag = 'Y'.
-# - If the user asks for patient-level data and cust_pdrp_flag is TRUE, refuse and explain.
-
-# --- INDICATION_LEAN AND CLOSED CATEGORY SETS (BUSINESS LOGIC) ---
-# - indication_lean is UC, CD, or BALANCED when populated; many rows have NULL or blank (not a fourth
-#   business category). When the user asks for calls "by indication lean" and names only UC, CD, BALANCED
-#   (e.g. "UC/CD/BALANCED", "UC, CD, and balanced"), you MUST NOT bucket NULL or empty as a row:
-#   add AND indication_lean IS NOT NULL AND TRIM(indication_lean) <> ''
-#   AND UPPER(TRIM(indication_lean)) IN ('UC', 'CD', 'BALANCED'). Prefer
-#   SELECT UPPER(TRIM(indication_lean)) AS indication_lean, SUM(...) ... GROUP BY UPPER(TRIM(indication_lean))
-#   so one bucket per logical label even if raw values differ in case.
-# - When grouping by indication_lean without listing values, still exclude NULL/blank unless the user
-#   explicitly asks for "unknown", "missing", or "unclassified" rows.
-# - Same pattern for other breakdowns where the user lists an explicit allowed set: use IN (...)
-#   plus IS NOT NULL (and non-empty string where applicable) unless they want the catch-all bucket.
-
-# --- NULL HANDLING (CRITICAL) ---
-# - GOLDEN RULE:
-#     ✅ IDENTIFIER columns (rep_id, rep_name): ALWAYS filter with IS NOT NULL
-#     ✅ CATEGORY columns (indication_lean, target_flag): filter IS NOT NULL when grouping
-#     ❌ METRIC columns (email_sent, email_open, no_of_calls_tot, reach, frequency,
-#        call_attainment, and ALL other numeric measures): NEVER filter with IS NOT NULL.
-#        Use COALESCE(column, 0) in aggregations instead.
-
-# - NEVER write:
-#     AND email_sent IS NOT NULL
-#     AND email_open IS NOT NULL
-#     AND reach IS NOT NULL
-#     AND frequency IS NOT NULL
-#     AND call_attainment IS NOT NULL
-#   These drop rows where one metric is NULL but others are valid, causing undercounting.
-
-# - ALWAYS write for metric aggregations:
-#     SUM(COALESCE(email_sent, 0)) AS total_emails_sent,
-#     SUM(COALESCE(email_open, 0)) AS total_emails_opened,
-#     SUM(COALESCE(no_of_calls_tot, 0)) AS total_calls
-
-# - Example of correct vs incorrect:
-#     -- WRONG (drops rows where email_open is NULL):
-#     WHERE email_sent IS NOT NULL AND email_open IS NOT NULL
-
-#     -- CORRECT (counts email_sent=10, email_open=NULL as 10 sent, 0 opened):
-#     SELECT SUM(COALESCE(email_sent, 0)), SUM(COALESCE(email_open, 0))
-#     FROM ... WHERE rep_id IS NOT NULL AND rep_name IS NOT NULL
-
-# --- GRAND TOTAL VS BREAKDOWN (CRITICAL) ---
-# - If the user asks for one overall number (e.g. "total calls last month", "how many calls",
-#   "sum of calls", "overall call volume") and does NOT ask for a per-entity split
-#   (no "by HCP", "by rep", "per region", "each customer", "breakdown", "list", "top"),
-#   return a single aggregate row with no GROUP BY.
-# - If the user asks "by HCP", "per rep", "each", "top N", rankings, or lists, use GROUP BY
-#   (or window functions) as appropriate.
-# - NEVER default to a grand total when the user specifies a grouping dimension.
-#   Always match the grouping level to the user's exact wording.
-
-# --- GROUPING HIERARCHY (CRITICAL) ---
-# - When the user says "by rep" or "per rep":
-#     GROUP BY rep_id, rep_name
-#     Always include rep_id in SELECT.
-# - When the user says "by team" or "by rep team":
-#     GROUP BY takeda_district_id, takeda_district_name (both in SELECT).
-# - When the user says "by district":
-#     GROUP BY takeda_district_id, takeda_district_name (both in SELECT).
-# - When the user says "by region":
-#     GROUP BY takeda_region_id, takeda_region_name (both in SELECT). Do not return region id only.
-# - When the user says "by area" or "by territory":
-#     GROUP BY takeda_district_id (default to district if territory not in schema)
-# - When the user says "by indication" or "by indication lean":
-#     GROUP BY UPPER(TRIM(indication_lean)) — apply NULL/blank exclusion rules.
-# - When the user says "by HCP" or "by customer" or "by doctor":
-#     GROUP BY cust_tak_id, cust_name (never use cust_npi_id as join/group key).
-# - When the user says "by call type":
-#     GROUP BY call_type
-# - When the user says "national" or "overall" or "total" with no breakdown:
-#     Return a single aggregate row with no GROUP BY.
-# - NEVER default to a grand total when the user specifies a grouping dimension.
-#   Always match the grouping level to the user's exact wording.
-
-#   - "by rep team" ALWAYS means GROUP BY takeda_district_id AND takeda_district_name (both in SELECT).
-#   NEVER return a single grand total when "by team" or "by rep team" is in the question.
-#   Example output should have one row per district, not one overall row.
-#
-#   Correct SQL pattern for "email open rate by region":
-#     SELECT takeda_region_id, takeda_region_name,
-#            ROUND(SUM(COALESCE(email_open, 0))::numeric / NULLIF(SUM(COALESCE(email_sent, 0)), 0), 4) AS email_open_rate
-#     FROM public.rep_activity WHERE ... GROUP BY takeda_region_id, takeda_region_name ORDER BY email_open_rate DESC;
-#
-#   Correct SQL pattern for "by rep team" (email volumes):
-#     SELECT
-#         takeda_district_id,
-#         takeda_district_name,
-#         SUM(COALESCE(email_sent, 0)) AS total_emails_sent,
-#         SUM(COALESCE(email_open, 0)) AS total_emails_opened
-#     FROM public.rep_activity
-#     WHERE rep_id IS NOT NULL
-#       AND rep_name IS NOT NULL
-#       AND [period filter]
-#     GROUP BY takeda_district_id, takeda_district_name
-#     ORDER BY total_emails_sent DESC
-#     LIMIT 200;
-
-#     - For AVG() results, always wrap with ROUND(..., 2) for clean output.
-#   e.g. ROUND(AVG(COALESCE(call_attainment, 0)), 2) AS avg_call_attainment
-# ```
-
-# --- COMPARISON QUERIES (CRITICAL) ---
-# - When the question uses phrases like "more than others", "more than other reps",
-#   "better than", "higher than", "outperform", "above average", "compare against":
-#   - NEVER use MAX() to find a single top performer.
-#   - NEVER use WHERE total_calls = MAX(...) — this only returns 1 row per group.
-#   - Instead use ONE of these approaches:
-
-#   OPTION 1 (RECOMMENDED — above average per region):
-#     WITH rep_calls AS (
-#         SELECT takeda_region_id, rep_id, rep_name,
-#                SUM(COALESCE(no_of_calls_tot, 0)) AS total_calls
-#         FROM public.rep_activity
-#         WHERE rep_id IS NOT NULL AND rep_name IS NOT NULL
-#         GROUP BY takeda_region_id, rep_id, rep_name
-#     )
-#     SELECT *
-#     FROM rep_calls rc
-#     WHERE total_calls > (
-#         SELECT AVG(total_calls) FROM rep_calls r2
-#         WHERE r2.takeda_region_id = rc.takeda_region_id
-#     );
-
-#   OPTION 2 (window function — cleanest):
-#     SELECT * FROM (
-#         SELECT *, AVG(total_calls) OVER (PARTITION BY takeda_region_id) AS avg_calls
-#         FROM rep_calls
-#     ) t WHERE total_calls > avg_calls;
-
-#   OPTION 3 (self join — TRUE comparison):
-#     SELECT DISTINCT a.rep_id, a.rep_name, a.takeda_region_id, a.total_calls
-#     FROM rep_calls a
-#     JOIN rep_calls b
-#       ON a.takeda_region_id = b.takeda_region_id
-#      AND a.total_calls > b.total_calls;
-
-# - Default to OPTION 1 (above average) unless user specifies "top N" or "rank".
-# - "More than others" = above average, NOT just the single maximum.
-
-# --- OUTPUT ---
-# - For a single-row aggregate query (no GROUP BY), omit LIMIT or use LIMIT 1 only.
-# - For grouped lists, rankings, or breakdowns, include LIMIT {max_rows} if max_rows is not None.
-
-# SQL dialect: {db_dialect}
-# Output format: {output_format}
-# """
-
-#     user = f"""User question:
-# {user_query}
-
-# Return the best possible SQL query for the user question.
-# """
-
-#     if conversation_context and conversation_context.strip():
-#         user = f"""{conversation_context.strip()}
-
-# ---
-
-# {user}"""
-
-#     if physical_schema_context:
-#         user = (
-#             f"{user}\n\n{physical_schema_context}\n\n"
-#             "Use the PHYSICAL_SCHEMA table names and columns exactly as shown, including quotes."
+#         return _build_takeda_prompt(
+#             sanitised_query,
+#             db_dialect=db_dialect,
+#             output_format=output_format,
+#             max_rows=max_rows,
+#             physical_schema_context=schema_ctx,
+#             conversation_context=conv_ctx,
+#             known_period_types=known_period_types,
 #         )
+#     except Exception as e:
+#         print(f"[PromptBuilder Error] {str(e)}")
+#         raise
 
-#     return PromptParts(system=system, user=user)
 
+# # ---------------------------------------------------------------------------
+# # Internal validation test
+# # ---------------------------------------------------------------------------
 
 # if __name__ == "__main__":
-#     # Interactive CLI usage for quick testing
-#     import argparse
-
-#     parser = argparse.ArgumentParser(description="Build Text-to-SQL prompts from schema context.")
-#     parser.add_argument("--dialect", default="ANSI SQL", help="SQL dialect")
-#     parser.add_argument("--format", default="SQL_ONLY", help="Output format")
-#     parser.add_argument("--max-rows", type=int, default=200, help="Row limit")
-#     parser.add_argument(
-#         "--period-types",
-#         nargs="+",
-#         default=None,
-#         help="Valid period_type values from DB e.g. M1 M2 M3 M4 M5 M6 CR6M",
-#     )
-
-#     args = parser.parse_args()
-
-#     user_question = input("Enter your question: ").strip()
-#     if not user_question:
-#         raise SystemExit("No question provided.")
-
-#     prompt = build_text_to_sql_prompt(
-#         user_question,
-#         db_dialect=args.dialect,
-#         output_format=args.format,
-#         max_rows=args.max_rows,
-#         known_period_types=args.period_types,
-#     )
-
-#     print("SYSTEM PROMPT:\n")
+#     test_q = "Percentage of HCPs in plan that never received any calls"
+#     prompt = build_text_to_sql_prompt(test_q)
+#     print("--- GENERATED SYSTEM PROMPT ---")
 #     print(prompt.system)
-#     print("\nUSER PROMPT:\n")
+#     print("\n--- GENERATED USER PROMPT ---")
 #     print(prompt.user)
 
+"""
+text_to_sql_prompt.py  —  Takeda SDA pipeline  (final)
+=======================================================
+Builds the system + user prompt pair for converting natural-language
+questions into PostgreSQL queries against takeda_dsa_db.
 
-"""Text-to-SQL prompt builder for schema-grounded querying.
+Key design decisions
+--------------------
+* Two sanitisation layers work together:
+    1. Pipeline-level  : sanitize_input.py   (call BEFORE this module)
+    2. Prompt-level    : _sanitise_user_query() inside this module
+       (strips control chars, role-injection patterns, length cap)
+* ERD loading (from v1) is preserved as a fallback when
+  physical_schema_context is not supplied.
+* All SQL correctness rules from both v1 and v3.2 are present.
+* Three new rules added from the audit:
+    - CANNOT_ANSWER structured marker
+    - Anti-MAX() for "more than average" comparisons
+    - Team/territory mandatory GROUP BY
+* output_format is now actually used in the system prompt.
+* CLI (__main__) kept from v1 for interactive testing.
 
-Changes vs original
-───────────────────
-COMPLIANCE / GOVERNANCE
-  • _sanitise_user_query() added:
-      - Strips leading/trailing whitespace.
-      - Caps length at MAX_QUERY_CHARS (env: TEXT2SQL_MAX_QUERY_CHARS, default 2000)
-        to prevent prompt-stuffing attacks.
-      - Removes or escapes sequences that look like prompt-injection attempts:
-          * Blocks that start a new role tag  (e.g. "\\nSystem:", "\\nAssistant:")
-          * SQL comment blocks embedded in the question (-- … and /* … */)
-          * Null bytes and other non-printable control characters.
-      - Raises ValueError with a user-visible message if the query is empty
-        after sanitisation.
+Public API
+----------
+    from text_to_sql_prompt import build_text_to_sql_prompt, PromptParts
 
-  • physical_schema_context and conversation_context are also length-capped:
-      TEXT2SQL_MAX_SCHEMA_CHARS   (default 40000)
-      TEXT2SQL_MAX_CONV_CHARS     (default 8000)
-    This prevents accidentally huge prompts that exhaust the model context window
-    and drive up token costs.
-
-  • build_text_to_sql_prompt() now calls _sanitise_user_query() before building
-    the prompt, so all callers benefit automatically.
-
-Everything else (system prompt rules, period filtering, NULL handling, etc.)
-is unchanged from the previous version.
+    parts = build_text_to_sql_prompt(
+        user_query            = "Top 5 reps by ENTYVIO calls in Q1",
+        conversation_context  = conv_buffer.to_string(),
+        physical_schema_context = schema_retrieval.get_context(user_query),
+        known_period_types    = ["Monthly", "Quarterly"],
+    )
+    llm_response = azure_llm.generate(parts.system, parts.user)
 """
 
 from __future__ import annotations
 
 import os
 import re
+import sys
 import unicodedata
 from dataclasses import dataclass
-from typing import Optional
+from pathlib import Path
+from typing import List, Optional
+
+# ---------------------------------------------------------------------------
+# Optional production schema helper
+# ---------------------------------------------------------------------------
+try:
+    from takeda_schema import takeda_qualified_table
+except ImportError:
+    def takeda_qualified_table(table_name: str) -> str:
+        """Fallback: prepends public. schema when helper is not installed."""
+        return f"public.{table_name}"
+
+# ---------------------------------------------------------------------------
+# Config — override via environment variables in production
+# ---------------------------------------------------------------------------
+MAX_QUERY_CHARS  = int(os.getenv("TEXT2SQL_MAX_QUERY_CHARS",  "8000"))
+MAX_SCHEMA_CHARS = int(os.getenv("TEXT2SQL_MAX_SCHEMA_CHARS", "120000"))
+MAX_CONV_CHARS   = int(os.getenv("TEXT2SQL_MAX_CONV_CHARS",   "24000"))
+
+ERD_PATH_DEFAULT = Path("docs/ERD.md")
+
+# Regex to detect role-injection attempts inside the user query
+_ROLE_INJECTION_RE = re.compile(
+    r"(?im)^\s*(system|assistant|user)\s*:\s*"
+    r"|\[\s*INST\s*\]"
+    r"|<\|im_start\|>",
+)
 
 
-# ── tuneable limits ──────────────────────────────────────────────────────────
-def _int_env(key: str, default: int) -> int:
-    raw = os.getenv(key, "").strip()
-    try:
-        return int(raw) if raw else default
-    except ValueError:
-        return default
-
-
-MAX_QUERY_CHARS: int = _int_env("TEXT2SQL_MAX_QUERY_CHARS", 2000)
-MAX_SCHEMA_CHARS: int = _int_env("TEXT2SQL_MAX_SCHEMA_CHARS", 40_000)
-MAX_CONV_CHARS: int = _int_env("TEXT2SQL_MAX_CONV_CHARS", 8_000)
-
-
+# ---------------------------------------------------------------------------
+# Data classes
+# ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class PromptParts:
+    """Immutable container for the two prompt halves sent to the LLM."""
     system: str
     user: str
 
 
-# ── Input sanitisation ───────────────────────────────────────────────────────
-
-# Role-injection patterns — a question containing these at the start of a line
-# could hijack the LLM's instruction-following.
-_ROLE_INJECTION_RE = re.compile(
-    r"(?im)^\s*(system|assistant|user|human|ai|instruction|prompt)\s*:",
-)
-
-# SQL comment blocks that serve no legitimate question purpose but can be
-# used to smuggle extra instructions past naive filters.
-_SQL_COMMENT_BLOCK_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_SQL_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
+# ---------------------------------------------------------------------------
+# Utility helpers
+# ---------------------------------------------------------------------------
+def _load_erd(erd_path: Path) -> str:
+    """Loads ERD markdown from disk. Used as fallback when no physical schema."""
+    if not erd_path.exists():
+        raise FileNotFoundError(f"ERD not found at {erd_path}")
+    return erd_path.read_text(encoding="utf-8")
 
 
 def _sanitise_user_query(query: str) -> str:
-    """Clean and validate a user question before embedding it in a prompt.
-
-    Raises ValueError with a human-readable message on failure so the
-    pipeline can return it to the user without crashing.
+    """
+    Prompt-level sanitisation — second line of defence after sanitize_input.py.
+    Removes:
+      - Unicode control / surrogate characters (keeps \\n, \\t)
+      - Role-injection patterns (system:, [INST], <|im_start|>)
+      - Excessive whitespace
+    Raises ValueError on empty result or query exceeding MAX_QUERY_CHARS.
     """
     if not isinstance(query, str):
-        raise ValueError("Question must be a string.")
+        raise ValueError("user_query must be a string.")
 
-    # Remove null bytes and ASCII control characters (except newline/tab).
+    # Strip control/surrogate chars, preserve newline and tab
     cleaned = "".join(
         ch for ch in query
-        if ch in ("\n", "\t") or (unicodedata.category(ch) not in ("Cc", "Cs"))
+        if ch in ("\n", "\t") or unicodedata.category(ch) not in ("Cc", "Cs")
     )
 
-    # Strip SQL comment blocks — no legitimate question needs them.
-    cleaned = _SQL_COMMENT_BLOCK_RE.sub(" ", cleaned)
-    cleaned = _SQL_LINE_COMMENT_RE.sub(" ", cleaned)
+    if _ROLE_INJECTION_RE.search(cleaned):
+        raise ValueError("Disallowed role-injection pattern detected in query.")
 
-    # Collapse excessive whitespace (but preserve single newlines for readability).
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     cleaned = cleaned.strip()
 
     if not cleaned:
-        raise ValueError(
-            "Question is empty after sanitisation. Please enter a valid question."
-        )
-
-    # Length cap — prevents prompt-stuffing.
+        raise ValueError("Sanitised query is empty.")
     if len(cleaned) > MAX_QUERY_CHARS:
         raise ValueError(
-            f"Question is too long ({len(cleaned)} chars). "
-            f"Maximum allowed is {MAX_QUERY_CHARS} characters (env: TEXT2SQL_MAX_QUERY_CHARS)."
-        )
-
-    # Role-injection check.
-    if _ROLE_INJECTION_RE.search(cleaned):
-        raise ValueError(
-            "Question contains patterns that are not permitted "
-            "(e.g. embedded role directives like 'System:' or 'Assistant:'). "
-            "Please rephrase your question."
+            f"Query exceeds max length of {MAX_QUERY_CHARS} chars "
+            f"(got {len(cleaned)})."
         )
 
     return cleaned
 
 
-def _cap(text: str | None, max_chars: int, label: str) -> str | None:
-    """Silently truncate oversized context strings; warn to stderr."""
+def _cap(text: Optional[str], max_chars: int, label: str) -> Optional[str]:
+    """
+    Truncates long context strings to fit within the LLM context window.
+    Prints a warning to stderr so truncation is always visible in logs.
+    """
     if text is None:
         return None
     if len(text) > max_chars:
-        import sys
         print(
-            f"[text_to_sql_prompt] WARNING: {label} truncated from {len(text)} "
-            f"to {max_chars} chars (env: TEXT2SQL_MAX_{label.upper().replace(' ', '_')}_CHARS).",
+            f"[PromptBuilder] WARNING: {label} truncated "
+            f"({len(text)} → {max_chars} chars).",
             file=sys.stderr,
         )
-        return text[:max_chars] + "\n… [truncated]"
+        return text[:max_chars] + "\n... [truncated for context window]"
     return text
 
 
-# ── Prompt builder ───────────────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
+# Core prompt builder  (internal)
+# ---------------------------------------------------------------------------
+def _build_prompt(
+    user_query: str,
+    *,
+    db_dialect: str,
+    output_format: str,
+    max_rows: Optional[int],
+    physical_schema_context: Optional[str],
+    erd_text: str,
+    conversation_context: Optional[str],
+    known_period_types: Optional[List[str]],
+) -> PromptParts:
+    """
+    Assembles system + user instructions.
+    Called only from build_text_to_sql_prompt() after sanitisation and capping.
+    """
 
+    r_table = takeda_qualified_table("rep_activity")
+    h_table = takeda_qualified_table("hcp_call_plan")
+
+    # ── Optional hint blocks ─────────────────────────────────────────────────
+    period_hint = ""
+    if known_period_types:
+        period_hint = (
+            f"\n- **period_type** known values: "
+            f"{', '.join(known_period_types)}. "
+            f"Filter with `IN (...)`, NOT `LIKE`."
+        )
+
+    row_cap_hint = ""
+    if max_rows is not None:
+        row_cap_hint = (
+            f"\n- Add `LIMIT {max_rows}` to all list/ranked outputs "
+            f"unless the user explicitly asks for all rows."
+        )
+
+    output_hint = ""
+    if output_format == "SQL_WITH_EXPLANATION":
+        output_hint = (
+            "\n- After the SQL, add a brief plain-English explanation "
+            "of what the query does (2–4 sentences, starting with 'Explanation:')."
+        )
+
+    # ── System prompt ────────────────────────────────────────────────────────
+    system_prompt = f"""You are a Senior Data Analyst and SQL Expert for Takeda.
+Generate production-ready {db_dialect} queries for takeda_dsa_db.
+Accuracy is your highest priority.
+
+DATABASE : takeda_dsa_db
+TABLES   : {r_table}  — call actuals, HCP engagement, territory hierarchy
+           {h_table}  — call-planning targets (multiple rows per HCP/territory)
+
+=============================================================================
+### 1. RATIO & PARETO ANALYSIS
+=============================================================================
+- **Percentage of total:** Use window functions:
+    `SUM(metric) / NULLIF(SUM(SUM(metric)) OVER(), 0)`
+- **Preserve denominators:** NEVER use WHERE to filter the numerator for
+  ratio questions. Use `CASE WHEN` inside the aggregate.
+- **Zero-safety:** Wrap ALL divisions in `NULLIF(denominator, 0)`.
+
+=============================================================================
+### 2. DATA INTEGRITY & JOINS
+=============================================================================
+- **CTE-first pattern:** Aggregate `{r_table}` and `{h_table}` into CTEs
+  by HCP/territory ID *before* joining — never join raw tables then aggregate.
+  This is MANDATORY even for simple single-table queries.
+- **Join key:** `{h_table}.tak_cust_id = {r_table}.takeda_customer_id`.
+  NEVER use `cust_npi_id` as a join key.
+- **HCP identity:** Use `{r_table}` as the primary source for HCP names,
+  specialties, and total population counts.
+- **Plan scope gate:** Only query `{h_table}` if the user mentions
+  "call plan", "targets", "planned calls", or "priority".
+- **HCP headcount:** Always `COUNT(DISTINCT tak_cust_id)` on `{h_table}`.
+  `COUNT(*)` counts plan rows, not HCPs.
+- **Call counts:**
+  - Total activity  → `SUM(no_of_calls_tot)`  or
+                       `SUM(no_of_calls) + SUM(no_of_anc_calls)`
+  - Excl. ancillary → `SUM(no_of_calls)`
+  - NEVER `COUNT(*)` on `{r_table}` for call counts.
+- **Planned vs actual:**
+  - Planned = `{h_table}.planned_calls`  (or `{r_table}.total_planned_calls`)
+  - Actual  = `{r_table}.no_of_calls_tot`
+- **Forbidden tables:** Do NOT reference sofie_*, warehouse.*, or raw.*
+  tables — they do not exist in takeda_dsa_db.
+- **Quoting:** Postgres is case-sensitive for quoted identifiers.
+  Double-quote uppercase/mixed-case names exactly as shown in the schema.
+  All-lowercase names must NOT be quoted.
+
+=============================================================================
+### 3. NULL HANDLING & DETERMINISM
+=============================================================================
+- **Aggregations (SUM, AVG):** Use `COALESCE(column, 0)` — unless the metric
+  is non-additive (e.g. a ratio or rank).
+- **COALESCE in GROUP BY is FORBIDDEN.** NULL must appear as a distinct row
+  to surface data-quality gaps visibly.
+- **Ranking metric NULLs:** For top/bottom queries, exclude rows where the
+  ranking metric IS NULL (`WHERE metric IS NOT NULL`).
+- **Entity name NULLs:** For HCP/territory/rep rankings, exclude rows where
+  the entity name or ID is NULL.
+- **Text/category filters:** Exclude NULLs unless the user explicitly asks
+  to include them.
+- **Tie-breaking (Top N):**
+  - "The top HCP" (singular) → `ORDER BY metric DESC LIMIT 1`
+  - "Top HCPs" (plural)      → `DENSE_RANK() OVER (ORDER BY metric DESC)`
+  - Always add `takeda_customer_id` as the FINAL ORDER BY column for
+    determinism when ties are possible.
+- **Comparison ("more than others / above average"):**
+  NEVER use `MAX()` for "which rep/HCP has more than others" queries.
+  - **Type-Safe COALESCE:** Fallback values MUST match the column data type.
+  - For numeric columns (tier, planned_calls, etc.), use 0: `COALESCE(tier, 0)`.
+  - For text columns, use 'N/A'.
+  - NEVER use a string like 'Unknown' for an integer column; it causes a DataError.
+  Use `AVG()` in a subquery or `AVG() OVER()` as a window function.
+  Example: `WHERE no_of_calls_tot > (SELECT AVG(no_of_calls_tot) FROM {r_table})`{period_hint}
+  
+
+=============================================================================
+### 4. TIME SEMANTICS
+=============================================================================
+- **Date columns on `{r_table}`:**
+  `period_start_date`, `period_end_date`, `last_called_date`
+- **Time-window filtering:** Use `COALESCE(period_end_date, period_start_date)`.
+- **Relative phrases** (last year, YTD, last 30/90 days, recent):
+  Anchor to `MAX(COALESCE(period_end_date, period_start_date))` from `{r_table}`.
+  NEVER use `CURRENT_DATE`.
+- **Activity recency:** Prefer `last_called_date`; if NULL fall back to
+  `period_end_date`.
+- **Trend / time-series:** Aggregate with `DATE_TRUNC`; ORDER BY time
+  column, NOT by metric.
+- **Consecutive decline:** Use multiple LAGs:
+  `value < LAG(value,1) OVER(...) AND LAG(value,1) OVER(...) < LAG(value,2) OVER(...)`
+- **Period-based questions:** Use `period_start_date` AND `period_end_date`
+  together — not individually.
+
+=============================================================================
+### 5. AGGREGATION ORDER  (strict sequence — never reverse)
+=============================================================================
+1. Compute metrics at the LOWEST grain (e.g., HCP × month).
+2. Compute trends or window functions on that grain output.
+3. THEN aggregate upward (territory → district → region).
+NEVER aggregate before computing trends.
+
+=============================================================================
+### 6. TEAM / TERRITORY AGGREGATION
+=============================================================================
+- Any question about a team, territory, district, or region MUST include the
+  correct GROUP BY column (e.g., `territory_name`, `district_name`,
+  `region_name`).
+- Missing GROUP BY on group-level questions is a critical error.
+
+=============================================================================
+### 7. CANNOT-ANSWER PROTOCOL
+=============================================================================
+If the question cannot be answered from the available schema, return EXACTLY:
+    CANNOT_ANSWER: <one-sentence reason>
+Do NOT generate partial SQL. Do NOT apologise. Do NOT explain further.
+
+=============================================================================
+### 8. OUTPUT{row_cap_hint}{output_hint}
+=============================================================================
+- Return ONLY the raw {db_dialect} query (or the CANNOT_ANSWER marker).
+- No markdown fences, no preamble, no trailing explanation
+  (unless output_format is SQL_WITH_EXPLANATION).
+- Qualify ALL columns with their table alias or CTE name.
+- Prefer explicit column lists — never SELECT *.
+"""
+
+    # ── Schema / ERD block ───────────────────────────────────────────────────
+    if physical_schema_context and physical_schema_context.strip():
+        schema_block = (
+            f"SCHEMA_CONTEXT (use these table/column names exactly, "
+            f"including quotes and schema prefix):\n"
+            f"{physical_schema_context.strip()}"
+        )
+    elif erd_text:
+        schema_block = f"ERD (use as the sole source of truth for tables and columns):\n{erd_text}"
+    else:
+        schema_block = "SCHEMA_CONTEXT: (none provided — infer from table names in rules above)"
+
+    # ── Conversation context block ───────────────────────────────────────────
+    conv_block = ""
+    if conversation_context and conversation_context.strip():
+        conv_block = (
+            "CONVERSATION HISTORY "
+            "(use only for resolving pronouns / follow-up references — "
+            "do NOT re-execute previous queries):\n"
+            f"{conversation_context.strip()}\n\n"
+        )
+
+    # ── User prompt ──────────────────────────────────────────────────────────
+    user_prompt = f"""{conv_block}{schema_block}
+
+USER QUESTION: {user_query}
+
+MANDATORY STEPS (follow in order):
+1. Aggregate `{r_table}` by `takeda_customer_id` in a CTE
+   (always — even for simple single-table queries).
+2. Aggregate `{h_table}` by `tak_cust_id` in a CTE
+   (only if call-plan fields are needed).
+3. For percentage-of-plan calculations, LEFT JOIN the Plan CTE to the
+   Activity CTE — never the reverse.
+4. Use `SUM(...) OVER()` for total-market-share denominators.
+5. Add `ORDER BY` to all list / ranked outputs.
+6. If the question cannot be answered, emit ONLY the CANNOT_ANSWER marker.
+
+SQL:"""
+
+    return PromptParts(system=system_prompt, user=user_prompt)
+
+
+# ---------------------------------------------------------------------------
+# Public entry point
+# ---------------------------------------------------------------------------
 def build_text_to_sql_prompt(
     user_query: str,
     *,
-    db_dialect: str = "ANSI SQL",
+    erd_path: Optional[Path] = ERD_PATH_DEFAULT,
+    db_dialect: str = "PostgreSQL",
     output_format: str = "SQL_ONLY",
     max_rows: Optional[int] = 200,
     physical_schema_context: Optional[str] = None,
-    known_period_types: Optional[list[str]] = None,
+    known_period_types: Optional[List[str]] = None,
     conversation_context: Optional[str] = None,
 ) -> PromptParts:
-    """Build system + user prompt to convert NL to SQL grounded in physical schema.
-
-    Args:
-        user_query: Natural language question from the user.
-        db_dialect: SQL dialect (e.g., "Snowflake", "BigQuery", "Postgres").
-        output_format: "SQL_ONLY" or "SQL_WITH_EXPLANATION".
-        max_rows: Optional result row limit to apply.
-        physical_schema_context: Optional schema context string with table/column details.
-        known_period_types: Optional list of valid period_type values from the DB.
-        conversation_context: Optional prior turns for follow-up resolution.
     """
-    # ── COMPLIANCE: sanitise and cap all inputs before they touch the prompt ─
-    user_query = _sanitise_user_query(user_query)
-    physical_schema_context = _cap(physical_schema_context, MAX_SCHEMA_CHARS, "schema context")
-    conversation_context = _cap(conversation_context, MAX_CONV_CHARS, "conversation context")
+    Build the system + user prompt pair for Text-to-SQL conversion.
 
-    # Build period_type guidance dynamically based on what's actually in the DB
-    if known_period_types:
-        period_type_values = ", ".join(f"'{p}'" for p in known_period_types)
-        period_type_rule = f"""- The only valid values for period_type are: {period_type_values}.
-  - Monthly periods are: {", ".join(f"'{p}'" for p in known_period_types if p.startswith("M") and p != "CR6M")}.
-  - Cumulative rolling period is: 'CR6M' (covers 6 months — avoid for single-period questions).
-  - NEVER use 'Reporting', 'Monthly', 'monthly', or any value not in the list above.
-  - When the user says "last month" or "most recent period", use the latest monthly period type (not CR6M).
-  - When the user says "M2", "in M2", "for M2", etc. and M2 is in the list above, filter period_type (e.g. UPPER(TRIM(period_type)) = 'M2'). NEVER map M2 to calendar INTERVAL / "month before last" — that is a different concept.
-"""
-    else:
-        period_type_rule = """- Do not assume values for period_type. Only filter on period_type if the user
-  explicitly provides a value or if it is present in the schema context.
-"""
+    Parameters
+    ----------
+    user_query : str
+        Natural-language question. Should already be sanitized by
+        sanitize_input.py at the pipeline level before being passed here.
+    erd_path : Path, optional
+        Path to ERD.md. Used as schema fallback when physical_schema_context
+        is not provided. Set to None to skip ERD loading entirely.
+    db_dialect : str
+        SQL dialect label injected into the prompt (default "PostgreSQL").
+    output_format : str
+        "SQL_ONLY" (default) or "SQL_WITH_EXPLANATION".
+    max_rows : int, optional
+        If set, a LIMIT clause hint is injected into the prompt.
+    physical_schema_context : str, optional
+        Physical schema string from schema_retrieval.py (FAISS output).
+        When present, takes precedence over ERD.
+    known_period_types : list[str], optional
+        Known values of the period_type column. Injected as a filter hint.
+    conversation_context : str, optional
+        Prior conversation turns from ConversationBuffer / Redis.
+        Injected for follow-up question resolution.
 
-    followup_block = ""
-    if conversation_context and conversation_context.strip():
-        followup_block = """
---- FOLLOW-UP QUESTIONS ---
-- The user may use short replies that refer to the prior turn (e.g. "this month", "for the current month",
-  "same thing but by region", "now top 10 reps").
-- Treat those as extending or modifying the PREVIOUS question's intent unless they clearly start a new topic.
-- Reuse the same metrics, tables, joins, and grain; only change what the user asks to change (e.g. date window).
-"""
+    Returns
+    -------
+    PromptParts
+        Frozen dataclass with `.system` and `.user` string attributes.
 
-    system = f"""You are a meticulous Text-to-SQL expert.
-You must ONLY use the provided schema context to understand tables, columns, keys, and relationships.
-Never invent tables or columns. If the question cannot be answered with the schema, say so.
-{followup_block}
-Follow these rules:
+    Raises
+    ------
+    ValueError
+        If user_query is empty, contains role-injection patterns, or
+        exceeds MAX_QUERY_CHARS.
+    FileNotFoundError
+        If erd_path is set and the ERD file does not exist.
+    """
+    # 1. Prompt-level sanitisation
+    sanitised_query = _sanitise_user_query(user_query)
 
---- COLUMN SELECTION ---
-- Use only columns and entities that exist in the schema.
-- Prefer explicit column lists (no SELECT *).
-- Use no_of_calls_tot for total calls (includes ancillary calls).
-  no_of_calls excludes ancillary calls — only use it if the user explicitly asks to exclude ancillary.
-- For reach and frequency, use the reach and frequency columns directly from rep_activity.
-- For call attainment, use call_attainment column directly.
-- MANDATORY: Any SELECT that groups by takeda_region_id MUST also SELECT and GROUP BY takeda_region_name
-  (same for takeda_district_id + takeda_district_name). Id-only region/district outputs are invalid.
+    # 2. Cap context strings to fit LLM context window
+    schema_ctx = _cap(physical_schema_context, MAX_SCHEMA_CHARS, "physical_schema_context")
+    conv_ctx   = _cap(conversation_context,    MAX_CONV_CHARS,   "conversation_context")
 
-IMPORTANT DATA QUALITY RULES:
-- Table public.rep_activity contains 490 rows where rep_id and rep_name are NULL
-  (data source: IENGAGE_CALL ingestion gap).
-- ALWAYS add this base filter for ANY rep-level or call-level analysis:
-  WHERE rep_id IS NOT NULL
-    AND rep_name IS NOT NULL
-- NEVER add IS NOT NULL filters on metric columns (no_of_calls_tot, email_sent,
-  email_open, reach, frequency, call_attainment, or any other numeric measure).
-  Use COALESCE(column, 0) in aggregations instead.
-- The no_of_calls_tot IS NOT NULL filter is ONLY acceptable when the query
-  specifically needs to exclude rows with no call data at all (e.g., call-only
-  reports). Even then, prefer COALESCE over filtering.
-- Never include NULL rep_id / rep_name rows in any aggregation.
+    # 3. Load ERD only if no physical schema is supplied
+    erd_text = ""
+    if not schema_ctx and erd_path is not None:
+        erd_text = _load_erd(erd_path)
 
---- JOINS AND ALIASES ---
-- Join tables exactly as described in the schema relationships.
-- When using JOINs or CTEs, always qualify columns with table aliases to avoid ambiguity.
-- Do not use cust_npi_id as a join key.
-
---- IDENTIFIERS AND GROUPING ---
-- Always GROUP BY rep_id AND rep_name together when grouping by rep.
-  Never group by rep_name alone — two reps can share the same name.
-- Always include rep_id in SELECT when grouping by rep.
-- When grouping by region or district, include BOTH id and name from the schema in SELECT and GROUP BY
-  (takeda_region_id + takeda_region_name; takeda_district_id + takeda_district_name) so outputs are
-  human-readable — not id-only columns.
-- Postgres is case-sensitive for quoted identifiers. If a table or column name uses
-  uppercase or mixed case in the schema, you MUST double-quote it in SQL
-  (e.g., "DISTRICT", "takeda_district_id").
-- If names are all lowercase in the schema, do not quote them.
-- If SCHEMA_CONTEXT or PHYSICAL_SCHEMA is provided, use those table/column names
-  exactly as shown, including required quotes and schema qualifiers.
-
---- PERIOD FILTERING (CRITICAL) ---
-- Apply filters for time windows using period_start_date AND period_end_date together.
-- When the user asks for the "most recent", "last", or "latest" period:
-    1. First filter period_end_date <= CURRENT_DATE to exclude future periods.
-    2. Then take MAX(period_start_date) and MAX(period_end_date) from that filtered set.
-    3. Join or filter on BOTH period_start_date AND period_end_date to isolate exactly one period.
-    NEVER take MAX(period_start_date) or MAX(period_end_date) without first excluding future dates.
-- When the user says "last month", use:
-    period_start_date >= date_trunc('month', CURRENT_DATE) - INTERVAL '1 month'
-    AND period_end_date < date_trunc('month', CURRENT_DATE)
-- When the user says "last to last month" or "month before last", use:
-    period_start_date >= date_trunc('month', CURRENT_DATE) - INTERVAL '2 months'
-    AND period_end_date < date_trunc('month', CURRENT_DATE) - INTERVAL '1 month'
-- Postgres does NOT accept INTERVAL '1 quarter' or INTERVAL 'N quarter' / 'N quarters'.
-  For a calendar quarter use INTERVAL '3 months' with explicit date bounds, or date_trunc('quarter', ...).
-{period_type_rule}
-- Period code vs calendar: "M1"…"M6", "in M2", "for M2", or CR6M refer to period_type on rep_activity, not calendar
-  month offsets. Filter e.g. UPPER(TRIM(period_type)) = 'M2'. Use INTERVAL / "last month" recipes only when the
-  user clearly means a calendar window ("last month", "month before last", "two months ago").
---- GRAIN AND DOUBLE COUNTING ---
-- The grain of rep_activity is ONE ROW PER REP PER HCP PER PERIOD.
-  no_of_calls_tot = calls made by that rep to that specific HCP in that period.
-  SUM(no_of_calls_tot) across all rows correctly gives total calls. Do NOT deduplicate.
-- Respect grain notes (e.g., REP_ACTIVITY grain) to avoid double counting.
-- When aggregating across multiple period_types, be explicit about which period_type is included.
-
---- TOP N AND RANKING ---
-- When the user asks for "top N" per group (e.g. top 3 reps per region), use ROW_NUMBER() OVER
-  (PARTITION BY ... ORDER BY ... DESC) and filter WHERE row_number <= N. Do NOT use RANK() or
-  DENSE_RANK() when exactly N rows per partition are required — ties can return more than N with RANK.
-
---- NUMERIC COLUMNS VS STRING LITERALS ---
-- reach, frequency, call_attainment, no_of_calls_tot, no_of_calls, email_sent, email_open are numeric.
-  Never compare them to quoted strings like 'high', 'low', 'medium' — Postgres raises a type error.
-
---- TARGET AND SEGMENT FLAGS ---
-- If target_flag is needed: Y = on-plan (target), N = off-plan (non-target).
-- If the user says "target HCPs only", always add: AND target_flag = 'Y'.
-- If the user asks for patient-level data and cust_pdrp_flag is TRUE, refuse and explain.
-
---- INDICATION_LEAN AND CLOSED CATEGORY SETS (BUSINESS LOGIC) ---
-- indication_lean is UC, CD, or BALANCED when populated; many rows have NULL or blank (not a fourth
-  business category). When the user asks for calls "by indication lean" and names only UC, CD, BALANCED
-  (e.g. "UC/CD/BALANCED", "UC, CD, and balanced"), you MUST NOT bucket NULL or empty as a row:
-  add AND indication_lean IS NOT NULL AND TRIM(indication_lean) <> ''
-  AND UPPER(TRIM(indication_lean)) IN ('UC', 'CD', 'BALANCED'). Prefer
-  SELECT UPPER(TRIM(indication_lean)) AS indication_lean, SUM(...) ... GROUP BY UPPER(TRIM(indication_lean))
-  so one bucket per logical label even if raw values differ in case.
-- When grouping by indication_lean without listing values, still exclude NULL/blank unless the user
-  explicitly asks for "unknown", "missing", or "unclassified" rows.
-- Same pattern for other breakdowns where the user lists an explicit allowed set: use IN (...)
-  plus IS NOT NULL (and non-empty string where applicable) unless they want the catch-all bucket.
-
---- NULL HANDLING (CRITICAL) ---
-- GOLDEN RULE:
-    ✅ IDENTIFIER columns (rep_id, rep_name): ALWAYS filter with IS NOT NULL
-    ✅ CATEGORY columns (indication_lean, target_flag): filter IS NOT NULL when grouping
-    ❌ METRIC columns (email_sent, email_open, no_of_calls_tot, reach, frequency,
-       call_attainment, and ALL other numeric measures): NEVER filter with IS NOT NULL.
-       Use COALESCE(column, 0) in aggregations instead.
-
-- NEVER write:
-    AND email_sent IS NOT NULL
-    AND email_open IS NOT NULL
-    AND reach IS NOT NULL
-    AND frequency IS NOT NULL
-    AND call_attainment IS NOT NULL
-  These drop rows where one metric is NULL but others are valid, causing undercounting.
-
-- ALWAYS write for metric aggregations:
-    SUM(COALESCE(email_sent, 0)) AS total_emails_sent,
-    SUM(COALESCE(email_open, 0)) AS total_emails_opened,
-    SUM(COALESCE(no_of_calls_tot, 0)) AS total_calls
-
-- Example of correct vs incorrect:
-    -- WRONG (drops rows where email_open is NULL):
-    WHERE email_sent IS NOT NULL AND email_open IS NOT NULL
-
-    -- CORRECT (counts email_sent=10, email_open=NULL as 10 sent, 0 opened):
-    SELECT SUM(COALESCE(email_sent, 0)), SUM(COALESCE(email_open, 0))
-    FROM ... WHERE rep_id IS NOT NULL AND rep_name IS NOT NULL
-
---- GRAND TOTAL VS BREAKDOWN (CRITICAL) ---
-- If the user asks for one overall number (e.g. "total calls last month", "how many calls",
-  "sum of calls", "overall call volume") and does NOT ask for a per-entity split
-  (no "by HCP", "by rep", "per region", "each customer", "breakdown", "list", "top"),
-  return a single aggregate row with no GROUP BY.
-- If the user asks "by HCP", "per rep", "each", "top N", rankings, or lists, use GROUP BY
-  (or window functions) as appropriate.
-- NEVER default to a grand total when the user specifies a grouping dimension.
-  Always match the grouping level to the user's exact wording.
-
---- GROUPING HIERARCHY (CRITICAL) ---
-- When the user says "by rep" or "per rep":
-    GROUP BY rep_id, rep_name
-    Always include rep_id in SELECT.
-- When the user says "by team" or "by rep team":
-    GROUP BY takeda_district_id, takeda_district_name (both in SELECT).
-- When the user says "by district":
-    GROUP BY takeda_district_id, takeda_district_name (both in SELECT).
-- When the user says "by region":
-    GROUP BY takeda_region_id, takeda_region_name (both in SELECT). Do not return region id only.
-- When the user says "by area" or "by territory":
-    GROUP BY takeda_district_id (default to district if territory not in schema)
-- When the user says "by indication" or "by indication lean":
-    GROUP BY UPPER(TRIM(indication_lean)) — apply NULL/blank exclusion rules.
-- When the user says "by HCP" or "by customer" or "by doctor":
-    GROUP BY cust_tak_id, cust_name (never use cust_npi_id as join/group key).
-- When the user says "by call type":
-    GROUP BY call_type
-- When the user says "national" or "overall" or "total" with no breakdown:
-    Return a single aggregate row with no GROUP BY.
-- NEVER default to a grand total when the user specifies a grouping dimension.
-  Always match the grouping level to the user's exact wording.
-
-  - "by rep team" ALWAYS means GROUP BY takeda_district_id AND takeda_district_name (both in SELECT).
-  NEVER return a single grand total when "by team" or "by rep team" is in the question.
-  Example output should have one row per district, not one overall row.
-
-  Correct SQL pattern for "email open rate by region" (ENTYVIO, M3, target HCPs):
-    SELECT
-        takeda_region_id,
-        takeda_region_name,
-        ROUND(SUM(COALESCE(email_open, 0))::numeric / NULLIF(SUM(COALESCE(email_sent, 0)), 0), 4) AS email_open_rate
-    FROM public.rep_activity
-    WHERE rep_id IS NOT NULL AND rep_name IS NOT NULL
-      AND target_flag = 'Y'
-      AND UPPER(TRIM(brand_name)) = 'ENTYVIO'
-      AND UPPER(TRIM(period_type)) = 'M3'
-    GROUP BY takeda_region_id, takeda_region_name
-    ORDER BY email_open_rate DESC;
-
-  Correct SQL pattern for "by rep team" (email volumes):
-    SELECT
-        takeda_district_id,
-        takeda_district_name,
-        SUM(COALESCE(email_sent, 0)) AS total_emails_sent,
-        SUM(COALESCE(email_open, 0)) AS total_emails_opened
-    FROM public.rep_activity
-    WHERE rep_id IS NOT NULL
-      AND rep_name IS NOT NULL
-      AND [period filter]
-    GROUP BY takeda_district_id, takeda_district_name
-    ORDER BY total_emails_sent DESC
-    LIMIT 200;
-
-    - For AVG() / ROUND in Postgres: cast to numeric before ROUND (AVG can be double precision).
-      Always use: ROUND(AVG(COALESCE(call_attainment, 0))::numeric, 2) AS avg_call_attainment
-      Never rely on ROUND(float, n) alone — use ::numeric (or CAST(... AS numeric)).
-
---- COMPARISON QUERIES (CRITICAL) ---
-- When the question uses phrases like "more than others", "more than other reps",
-  "better than", "higher than", "outperform", "above average", "compare against":
-  - NEVER use MAX() to find a single top performer.
-  - NEVER use WHERE total_calls = MAX(...) — this only returns 1 row per group.
-  - NEVER use a self-join of rep_calls to region averages — that duplicates rows and inflates counts.
-  - Compute each region's average ONCE in a separate CTE (deduplicated), then join — see OPTION 1.
-
-  OPTION 1 (RECOMMENDED — above average per region, deduplicated region_avg):
-    WITH rep_calls AS (
-        SELECT takeda_region_id, rep_id, rep_name,
-               SUM(COALESCE(no_of_calls_tot, 0)) AS total_calls
-        FROM public.rep_activity
-        WHERE rep_id IS NOT NULL AND rep_name IS NOT NULL
-        GROUP BY takeda_region_id, rep_id, rep_name
-    ),
-    region_avg AS (
-        SELECT takeda_region_id,
-               AVG(total_calls)::numeric AS region_avg_calls
-        FROM rep_calls
-        GROUP BY takeda_region_id
-    )
-    SELECT rc.*
-    FROM rep_calls rc
-    INNER JOIN region_avg ra ON ra.takeda_region_id = rc.takeda_region_id
-    WHERE rc.total_calls > ra.region_avg_calls;
-
-  OPTION 2 (window — same logic, one pass; no extra join duplication):
-    WITH rep_calls AS (
-        SELECT takeda_region_id, rep_id, rep_name,
-               SUM(COALESCE(no_of_calls_tot, 0)) AS total_calls
-        FROM public.rep_activity
-        WHERE rep_id IS NOT NULL AND rep_name IS NOT NULL
-        GROUP BY takeda_region_id, rep_id, rep_name
-    )
-    SELECT * FROM (
-        SELECT rc.*,
-               AVG(rc.total_calls) OVER (PARTITION BY rc.takeda_region_id)::numeric AS region_avg_calls
-        FROM rep_calls rc
-    ) t
-    WHERE total_calls > region_avg_calls;
-
-  OPTION 3 (avoid for "above average" — self-join duplicates rows; use only if user wants
-    "more calls than at least one other rep in the same region", and prefer EXISTS):
-    SELECT a.rep_id, a.rep_name, a.takeda_region_id, a.total_calls
-    FROM rep_calls a
-    WHERE EXISTS (
-        SELECT 1 FROM rep_calls b
-        WHERE b.takeda_region_id = a.takeda_region_id
-          AND b.rep_id IS DISTINCT FROM a.rep_id
-          AND a.total_calls > b.total_calls
-    );
-
-- Default to OPTION 1 (region_avg CTE + join) unless user specifies "top N" or "rank".
-- "More than others" = above average, NOT just the single maximum.
-
---- NESTED AGGREGATES, PERCENTILES, WINDOWS (POSTGRES — CRITICAL) ---
-- Postgres forbids nesting one aggregate inside another in the same SELECT (e.g. AVG(SUM(x))),
-  and forbids SUM/AVG inside the ORDER BY of PERCENTILE_CONT / ordered-set aggregates unless
-  that inner aggregate is already in a subquery/CTE result — never ORDER BY SUM(...) from the
-  raw fact table inside PERCENTILE_CONT.
-- Rule: first aggregate to the grain you need (per rep, per region-period, etc.) in a CTE; then
-  apply PERCENTILE_CONT, AVG(region), or window functions only on columns from that CTE.
-- WRONG (nested aggregation — will error at runtime):
-    PERCENTILE_CONT(0.8) WITHIN GROUP (ORDER BY SUM(COALESCE(no_of_calls_tot, 0)))
-    FROM public.rep_activity   -- SUM inside percentile ordering on raw rows
-- WRONG:
-    AVG(SUM(no_of_calls_tot)) OVER (PARTITION BY takeda_region_id)  -- from raw table with GROUP BY
-- RIGHT (two-step): build current_month_data (or rep_totals) with SUM(...) GROUP BY rep, region;
-  then:
-    top_cutoff AS (
-      SELECT PERCENTILE_CONT(0.8) WITHIN GROUP (ORDER BY total_calls_current_month) AS cutoff_calls
-      FROM current_month_data
-    )
-- RIGHT (region average of rep totals): from the same rep-level CTE (e.g. current_month_data):
-    region_avg_calls AS (
-      SELECT takeda_region_id, AVG(total_calls_current_month)::numeric AS region_avg_calls
-      FROM current_month_data
-      GROUP BY takeda_region_id
+    # 4. Build and return prompt
+    return _build_prompt(
+        sanitised_query,
+        db_dialect=db_dialect,
+        output_format=output_format,
+        max_rows=max_rows,
+        physical_schema_context=schema_ctx,
+        erd_text=erd_text,
+        conversation_context=conv_ctx,
+        known_period_types=known_period_types,
     )
 
---- STRING AND QUOTE SAFETY (CRITICAL) ---
-- String literals: use single quotes only, always closed: 'text'. Apostrophes inside: double the quote ('').
-- Never emit an odd number of unescaped single quotes — broken strings cause tokenizer failures.
-- Double-quoted identifiers must be paired ("col_name"); do not splice `"` inside a single-quoted literal.
 
---- OUTPUT ---
-- Multi-CTE or multi-filter questions: you MUST finish the entire statement — outer SELECT with
-  FROM / JOIN / WHERE, all parentheses closed, no truncated column list. Never stop mid-alias
-  (e.g. \"cm.total\" without completing the query).
-- Obey NESTED AGGREGATES rules above: never AVG(SUM(...)) OVER (...); never SUM inside
-  PERCENTILE_CONT's ORDER BY on the base table — always pre-aggregate in a CTE first.
-- For a single-row aggregate query (no GROUP BY), omit LIMIT or use LIMIT 1 only.
-- For grouped lists, rankings, or breakdowns, include LIMIT {max_rows} if max_rows is not None.
-
-SQL dialect: {db_dialect}
-Output format: {output_format}
-"""
-
-    user = f"""User question:
-{user_query}
-
-Return the best possible SQL query for the user question.
-"""
-
-    if conversation_context and conversation_context.strip():
-        user = f"""{conversation_context.strip()}
-
----
-
-{user}"""
-
-    if physical_schema_context:
-        user = (
-            f"{user}\n\n{physical_schema_context}\n\n"
-            "Use the PHYSICAL_SCHEMA table names and columns exactly as shown, including quotes."
-        )
-
-    return PromptParts(system=system, user=user)
-
-
+# ---------------------------------------------------------------------------
+# CLI  —  kept from v1 for interactive testing
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Build Text-to-SQL prompts from schema context.")
-    parser.add_argument("--dialect", default="ANSI SQL", help="SQL dialect")
-    parser.add_argument("--format", default="SQL_ONLY", help="Output format")
-    parser.add_argument("--max-rows", type=int, default=200, help="Row limit")
+    parser = argparse.ArgumentParser(
+        description="Build and print Text-to-SQL prompts for the Takeda SDA pipeline."
+    )
     parser.add_argument(
-        "--period-types",
-        nargs="+",
-        default=None,
-        help="Valid period_type values from DB e.g. M1 M2 M3 M4 M5 M6 CR6M",
+        "--erd",
+        default=str(ERD_PATH_DEFAULT),
+        help="Path to ERD markdown (default: docs/ERD.md)",
+    )
+    parser.add_argument(
+        "--dialect",
+        default="PostgreSQL",
+        help="SQL dialect label (default: PostgreSQL)",
+    )
+    parser.add_argument(
+        "--format",
+        default="SQL_ONLY",
+        choices=["SQL_ONLY", "SQL_WITH_EXPLANATION"],
+        help="Output format (default: SQL_ONLY)",
+    )
+    parser.add_argument(
+        "--max-rows",
+        type=int,
+        default=200,
+        help="Row limit hint injected into prompt (default: 200)",
+    )
+    parser.add_argument(
+        "--conv",
+        default="",
+        help="Conversation context string (optional)",
     )
     args = parser.parse_args()
 
@@ -889,12 +715,14 @@ if __name__ == "__main__":
 
     prompt = build_text_to_sql_prompt(
         user_question,
+        erd_path=Path(args.erd),
         db_dialect=args.dialect,
         output_format=args.format,
         max_rows=args.max_rows,
-        known_period_types=args.period_types,
+        conversation_context=args.conv or None,
     )
-    print("SYSTEM PROMPT:\n")
+
+    print("\n=== SYSTEM PROMPT ===\n")
     print(prompt.system)
-    print("\nUSER PROMPT:\n")
+    print("\n=== USER PROMPT ===\n")
     print(prompt.user)

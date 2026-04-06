@@ -1,10 +1,84 @@
 {
   "docs": [
     {
-      "id": "public.rep_activity",
-      "table": "public.rep_activity",
-      "text": "Table: public.rep_activity: takeda_customer_id (character varying), cust_npi_id (character varying), cust_full_name (character varying), cust_title (character varying), hcp_decile (integer), hcp_segment (character varying), indication_lean (character varying), roa_preference (character varying), pen_aspiring_writer (character varying), pen_writer (character varying), cust_pdrp_flag (boolean), cust_address (character varying), cust_city (character varying), cust_state (character), cust_zip_code (character varying), cust_specialty_code (character varying), cust_specialty_desc (character varying), cust_outlet_id (character varying), cust_outlet_name (character varying), cust_outlet_address (character varying), cust_outlet_city (character varying), cust_outlet_state_code (character), cust_outlet_zip_code (character varying), cust_parent_1_id (character varying), cust_parent_1_org_name (character varying), cust_parent_1_address (character varying), cust_parent_1_city (character varying), cust_parent_1_state_code (character), cust_parent_1_zip_code (character varying), cust_parent_2_id (character varying), cust_parent_2_org_name (character varying), cust_parent_2_address (character varying), cust_parent_2_city (character varying), cust_parent_2_state_code (character), cust_parent_2_zip_code (character varying), academic_flag (character), kam_account (character), takeda_territory_id (character varying), takeda_territory_name (character varying), emp_type (character varying), rep_id (character varying), rep_name (character varying), rep_team (character varying), red_team_sso_login_id (character varying), purple_team_sso_login_id (character varying), kam_sso_login_id (character varying), takeda_district_id (character varying), takeda_district_name (character varying), dist_sso_login_id (character varying), takeda_region_id (character varying), takeda_region_name (character varying), reg_sso_login_id (character varying), ho_sso_login_id (character varying), brand_name (character varying), market_name (character varying), ndc_code (character varying), ndc_type (character varying), data_source (character varying), cust_typ (character varying), period_type (character varying), period_start_date (date), period_end_date (date), refresh_date (date), target_flag (character), interaction_type (character varying), total_planned_calls (integer), initial_planned_calls (integer), call_plan_type_territory (character varying), call_plan_type_territory_comb (character varying), call_plan_type_district (character varying), call_plan_type_region (character varying), call_plan_type_nation (character varying), no_of_calls (integer), no_of_anc_calls (integer), no_of_calls_tot (integer), call_attainment (double precision), reach (integer), frequency (double precision), hcp_reach (integer), target_hcps (integer), email_activity_date (date), email_sent (integer), email_open (integer), email_clicked (integer), samples_distributed (integer), last_called_by (character varying), last_called_date (date), no_of_days_from_last_interaction (integer), roa (character varying), indication (character varying), hcp_added (integer), hcp_recommended (integer), hcp_dropped (integer), hcp_non_planned (integer), last_called_date_full (date), tot (double precision), active_days (integer)"
+      "id": "warehouse.cw_act_fact_pc_mnth",
+      "table": "warehouse.cw_act_fact_pc_mnth",
+      "text": "Table: warehouse.cw_act_fact_pc_mnth: call_id (character varying, PK, unique call identifier), calendar_date_key (character varying, FK NOT NULL references cw_calendar_date, YYYYMMDD format), product_key (character varying, FK nullable references vw_t_product_hierarchy, MD5 hash or -1), interaction_type (character varying, nullable, 17 possible values e.g. F2F_CALL PRESCRIBER_CALL NON_PRESCRIBER_CALL), terr_code (character varying, FK nullable 3%, = takeda_territory_id JOIN key to raw.rep_activity), tak_cust_id (character varying, FK nullable 5%, = takeda_customer_id JOIN key to raw.rep_activity), sales_org_key (character varying, FK nullable references ref_sales_org), act_group_id (character varying, nullable), no_of_calls (integer, number of calls), created_at (timestamp with time zone, nullable DEFAULT NOW())"
+    },
+    {
+      "id": "raw.rep_activity",
+      "table": "raw.rep_activity",
+      "text": "Table: raw.rep_activity: takeda_customer_id (character varying, HCP identifier, JOIN key to cw_act_fact_pc_mnth.tak_cust_id), cust_npi_id (character varying, National Provider Identifier), cust_full_name (character varying, HCP full name), cust_title (character varying, e.g. Medical Doctor Registered Nurse Physician Assistant), hcp_decile (integer, 1 to 10), hcp_segment (character varying, e.g. HIGH UC HIGH CD NON-ENTYVIO USER LOW WRITER), indication_lean (character varying, UC or CD or BALANCED), roa_preference (character varying, route of administration preference), cust_specialty_code (character varying, e.g. GAST INTM RGNR ONCO PEDI SURG), cust_specialty_desc (character varying, e.g. GASTROENTEROLOGY INTERNAL MEDICINE), cust_address (character varying), cust_city (character varying), cust_state (character varying, 2-letter state code), cust_zip_code (character varying), takeda_territory_id (character varying, JOIN key to cw_act_fact_pc_mnth.terr_code), takeda_territory_name (character varying, e.g. NEW ORLEANS LA), takeda_district_id (character varying, e.g. DS414 DS407), takeda_district_name (character varying, e.g. SOUTH CENTRAL DELTA), takeda_region_id (character varying, e.g. RS103 RS102), takeda_region_name (character varying, e.g. WEST CENTRAL EAST SOUTH), rep_id (character varying), rep_name (character varying), rep_team (character varying), brand_name (character varying, e.g. ENTYVIO), market_name (character varying, e.g. INFLAMMATORY BOWEL DISEASE), period_type (character varying, CR6M or M1 or M2), target_flag (character varying, Y or N), interaction_type (character varying, 17 possible values), total_planned_calls (integer), initial_planned_calls (integer), call_plan_type_territory (character varying, Non-planned or Planned or Target), no_of_calls (integer, actual calls made), no_of_anc_calls (integer), call_attainment (numeric 5 2, attainment ratio), reach (integer), frequency (numeric 5 2), hcp_reach (integer), target_hcps (integer), email_sent (integer), email_open (integer), email_clicked (integer), samples_distributed (integer), last_called_by (character varying), last_called_date (date), no_of_days_from_last_interaction (integer), roa (character varying, IV/PEN or SC or ORAL or IV & SC), indication (character varying, UC/CD or UC or CD or IBD), hcp_added (character varying, Y or N), hcp_dropped (character varying, Y or N), refresh_date (date), period_start_date (date), period_end_date (date), active_days (integer), created_at (timestamp with time zone, DEFAULT NOW())"
+    },
+    {
+      "id": "warehouse.t_cust_profile",
+      "table": "warehouse.t_cust_profile",
+      "text": "Table: warehouse.t_cust_profile: tak_cust_id (character varying, PK, = takeda_customer_id from raw.rep_activity), npi (character varying, National Provider Identifier), cust_full_name (character varying, HCP full name), cust_specialty_code (character varying, e.g. GAST INTM RGNR), cust_specialty_desc (character varying, e.g. GASTROENTEROLOGY INTERNAL MEDICINE), cust_state (character varying, 2-letter state code), cust_city (character varying), created_at (timestamp with time zone, nullable DEFAULT NOW())"
+    },
+    {
+      "id": "warehouse.cw_calendar_date",
+      "table": "warehouse.cw_calendar_date",
+      "text": "Table: warehouse.cw_calendar_date: calendar_date_key (character varying, PK, YYYYMMDD format), month_begin (date, first day of the month), week_end (date, Saturday of the ISO week), full_date (date, full calendar date)"
+    },
+    {
+      "id": "warehouse.ref_sales_org",
+      "table": "warehouse.ref_sales_org",
+      "text": "Table: warehouse.ref_sales_org: sales_org_key (character varying, PK, e.g. SO_T001), territory_code (character varying, = takeda_territory_id), territory_desc (character varying, e.g. NEW ORLEANS LA), district_desc (character varying, e.g. SOUTH CENTRAL DELTA NORTHEAST), region_desc (character varying, e.g. WEST CENTRAL EAST SOUTH), align_period (date, alignment period date)"
+    },
+    {
+      "id": "warehouse.vw_t_product_hierarchy",
+      "table": "warehouse.vw_t_product_hierarchy",
+      "text": "Table: warehouse.vw_t_product_hierarchy: product_key (character varying, PK, MD5 hash of product ID or -1 for unknown), product_name (character varying, e.g. Engage Meeting HCP or Engage Meeting HCP w/ meal or In office HCP), brand_name (character varying, e.g. ENTYVIO), market_name (character varying, e.g. IBD), roa (character varying, route of administration e.g. IV or SC or IV/SC)"
     }
   ],
-  "relationships": []
+  "relationships": [
+    {
+      "from": "raw.rep_activity",
+      "to": "warehouse.cw_act_fact_pc_mnth",
+      "on": "takeda_customer_id = tak_cust_id",
+      "cardinality": "one-to-many",
+      "nullable": false,
+      "label": "has calls"
+    },
+    {
+      "from": "raw.rep_activity",
+      "to": "warehouse.cw_act_fact_pc_mnth",
+      "on": "takeda_territory_id = terr_code",
+      "cardinality": "one-to-many",
+      "nullable": true,
+      "label": "has territory calls"
+    },
+    {
+      "from": "warehouse.cw_calendar_date",
+      "to": "warehouse.cw_act_fact_pc_mnth",
+      "on": "calendar_date_key",
+      "cardinality": "one-to-many",
+      "nullable": false,
+      "label": "has"
+    },
+    {
+      "from": "warehouse.vw_t_product_hierarchy",
+      "to": "warehouse.cw_act_fact_pc_mnth",
+      "on": "product_key",
+      "cardinality": "one-to-many",
+      "nullable": true,
+      "label": "sold in"
+    },
+    {
+      "from": "warehouse.ref_sales_org",
+      "to": "warehouse.cw_act_fact_pc_mnth",
+      "on": "sales_org_key",
+      "cardinality": "one-to-many",
+      "nullable": true,
+      "label": "has"
+    },
+    {
+      "from": "warehouse.t_cust_profile",
+      "to": "warehouse.cw_act_fact_pc_mnth",
+      "on": "tak_cust_id",
+      "cardinality": "one-to-many",
+      "nullable": true,
+      "label": "appears in"
+    }
+  ]
 }
