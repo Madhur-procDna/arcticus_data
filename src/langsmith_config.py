@@ -4,7 +4,30 @@ from __future__ import annotations
 
 import os
 
+try:
+    from langsmith import traceable as traceable
+except ImportError:  # pragma: no cover
+    def traceable(*d_args, **d_kwargs):
+        def _decorator(func):
+            return func
+
+        return _decorator
+
+
 _initialized = False
+
+
+def _env_truthy(key: str) -> bool:
+    return (os.getenv(key) or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def langsmith_tracing_disabled() -> bool:
+    return _env_truthy("SDA_DISABLE_LANGSMITH")
 
 
 def init_langsmith_tracing() -> bool:
@@ -15,6 +38,12 @@ def init_langsmith_tracing() -> bool:
     Returns True when tracing export is expected to be active.
     """
     global _initialized
+    if langsmith_tracing_disabled():
+        os.environ["LANGCHAIN_TRACING_V2"] = "false"
+        os.environ["LANGSMITH_TRACING"] = "false"
+        _initialized = True
+        return False
+
     key = (
         os.getenv("LANGCHAIN_API_KEY")
         or os.getenv("LANGSMITH_API_KEY")
@@ -53,7 +82,7 @@ def init_langsmith_tracing() -> bool:
 
 
 def langsmith_tracing_active() -> bool:
-    return bool(
+    return not langsmith_tracing_disabled() and bool(
         os.getenv("LANGCHAIN_API_KEY")
         or os.getenv("LANGSMITH_API_KEY")
     ) and os.getenv("LANGCHAIN_TRACING_V2", "").lower() == "true"
@@ -61,7 +90,9 @@ def langsmith_tracing_active() -> bool:
 
 def flush_langsmith_traces() -> None:
     """Push buffered runs to LangSmith before exit (CLI runs can otherwise look empty)."""
-    if not (os.getenv("LANGCHAIN_API_KEY") or os.getenv("LANGSMITH_API_KEY")):
+    if langsmith_tracing_disabled() or not (
+        os.getenv("LANGCHAIN_API_KEY") or os.getenv("LANGSMITH_API_KEY")
+    ):
         return
     try:
         from langsmith import Client

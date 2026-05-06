@@ -25,7 +25,9 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import re
 import time
+import urllib.error
 from typing import Callable, Tuple, Type
 
 logger = logging.getLogger(__name__)
@@ -104,7 +106,25 @@ def with_retry(
                 except retriable_exceptions as exc:
                     last_exc = exc
                     # Non-retriable HTTP codes: fail fast (e.g. 400 Bad Request, 401 Unauth)
+                    if isinstance(exc, urllib.error.HTTPError):
+                        if exc.code not in retriable_http_codes:
+                            logger.error(
+                                "[retry] %s — HTTP %d is not retriable; failing immediately.",
+                                func.__name__,
+                                exc.code,
+                            )
+                            raise
                     msg = str(exc)
+                    m_az = re.search(r"Azure OpenAI HTTP error (\d{3})", msg)
+                    if m_az:
+                        code = int(m_az.group(1))
+                        if code not in retriable_http_codes:
+                            logger.error(
+                                "[retry] %s — HTTP %d is not retriable; failing immediately.",
+                                func.__name__,
+                                code,
+                            )
+                            raise
                     if "HTTP error:" in msg or "Azure OpenAI HTTP error:" in msg:
                         for segment in msg.split():
                             try:

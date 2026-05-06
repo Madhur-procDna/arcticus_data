@@ -21,11 +21,16 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from redis_config import make_redis_client
+
 
 # ── Config ────────────────────────────────────────────────────────────────────
 _CTX_KEY   = "sda:context:turns"   # Redis list — most-recent first
-_MAX_TURNS = 6                      # default turns kept
-_CTX_TTL   = 1800                  # 30-minute session window (seconds)
+_MAX_TURNS = 8                      # default turns kept (multi-turn follow-ups)
+_CTX_TTL   = 7200                  # 2-hour session window — supports longer 3+ turn chats
+# Must match qa_pipeline anchor budget — truncating mid-SQL breaks follow-ups (e.g. "by region").
+_MAX_STORED_SQL_CHARS = int(os.getenv("CONVERSATION_MAX_SQL_CHARS", "12000"))
+_MAX_STORED_ANSWER_CHARS = int(os.getenv("CONVERSATION_MAX_ANSWER_CHARS", "4000"))
 
 
 # ── Metric / period / entity extractors ──────────────────────────────────────
@@ -80,10 +85,14 @@ def _extract_all(text: str, patterns: Dict[str, str]) -> List[str]:
 
 def _parse_turn(question: str, sql: str, answer: str = "") -> Dict[str, Any]:
     combined = f"{question} {sql}"
+    cap = max(600, _MAX_STORED_ANSWER_CHARS)
+    ans = answer.strip()
+    if len(ans) > cap:
+        ans = ans[: cap - 3] + "..."
     return {
         "question":  question,
         "sql":       sql,
-        "answer":    answer[:600] + "..." if len(answer) > 600 else answer,
+        "answer":    ans,
         "metric":    _extract(combined, _METRIC_PATTERNS),
         "period":    _extract(combined, _PERIOD_PATTERNS),
         "entities":  _extract_all(combined, _ENTITY_PATTERNS),
@@ -93,33 +102,9 @@ def _parse_turn(question: str, sql: str, answer: str = "") -> Dict[str, Any]:
 
 # ── Redis client ──────────────────────────────────────────────────────────────
 
-def _redis_enabled() -> bool:
-    flag = (os.getenv("REDIS_ENABLED") or "true").lower()
-    if flag in ("0", "false", "no", "off"):
-        return False
-    host = os.getenv("REDIS_HOST") or os.getenv("redis_host")
-    return bool(host and host.strip())
-
 
 def _make_client():
-    if not _redis_enabled():
-        return None
-    try:
-        import redis
-    except ImportError:
-        return None
-    host = (os.getenv("REDIS_HOST") or os.getenv("redis_host") or "").strip()
-    port = int(os.getenv("REDIS_PORT") or "6379")
-    db   = int(os.getenv("REDIS_DB")   or "0")
-    pw   = os.getenv("REDIS_PASSWORD") or None
-    if pw == "":
-        pw = None
-    return redis.Redis(
-        host=host, port=port, db=db, password=pw,
-        decode_responses=True,
-        socket_connect_timeout=2,
-        socket_timeout=2,
-    )
+    return make_redis_client()
 
 
 # ── ConversationContext (low-level Redis layer) ───────────────────────────────
@@ -131,9 +116,16 @@ class ConversationContext:
     Can also be used standalone if needed.
     """
 
-    def __init__(self, max_turns: int = _MAX_TURNS, ttl: int = _CTX_TTL):
+    def __init__(
+        self,
+        max_turns: int = _MAX_TURNS,
+        ttl: int = _CTX_TTL,
+        *,
+        redis_list_key: str | None = None,
+    ):
         self.max_turns = max_turns
         self.ttl       = ttl
+        self._key      = redis_list_key or _CTX_KEY
         self._client   = _make_client()
         self._memory: List[Dict] = []   # fallback when Redis is unavailable
 
@@ -145,9 +137,9 @@ class ConversationContext:
         if self._client:
             try:
                 pipe = self._client.pipeline()
-                pipe.lpush(_CTX_KEY, payload)
-                pipe.ltrim(_CTX_KEY, 0, self.max_turns - 1)
-                pipe.expire(_CTX_KEY, self.ttl)
+                pipe.lpush(self._key, payload)
+                pipe.ltrim(self._key, 0, self.max_turns - 1)
+                pipe.expire(self._key, self.ttl)
                 pipe.execute()
                 return
             except Exception:
@@ -160,7 +152,7 @@ class ConversationContext:
         """Return recent turns, newest first."""
         if self._client:
             try:
-                raw = self._client.lrange(_CTX_KEY, 0, self.max_turns - 1)
+                raw = self._client.lrange(self._key, 0, self.max_turns - 1)
                 return [json.loads(r) for r in raw if r]
             except Exception:
                 pass
@@ -169,7 +161,7 @@ class ConversationContext:
     def clear(self) -> None:
         if self._client:
             try:
-                self._client.delete(_CTX_KEY)
+                self._client.delete(self._key)
             except Exception:
                 pass
         self._memory.clear()
@@ -188,11 +180,18 @@ class ConversationContext:
             lines.append(f"  Entities : {', '.join(t.get('entities') or []) or 'unknown'}")
             sql_preview = t['sql'][:300] + ('...' if len(t['sql']) > 300 else '')
             lines.append(f"  SQL      : {sql_preview}")
+            ans = (t.get("answer") or "").strip()
+            if ans:
+                a_cap = 2000
+                ap = ans[:a_cap] + ("..." if len(ans) > a_cap else "")
+                lines.append(f"  Answer   : {ap}")
         lines.append(
             "\nIMPORTANT: If the current question uses pronouns or references "
-            "('same', 'instead', 'now show', 'that', 'those', 'compare'), "
+            "('same', 'instead', 'now show', 'that', 'those', 'compare', 'top 2', 'top 3'), "
             "inherit the metric, period, and entity from Prior turn 1 above unless "
-            "the user explicitly specifies a different value."
+            "the user explicitly specifies a different value. "
+            "Short asks like **top N** mean: same topic / territory / table grain as the prior answer — "
+            "take the first N rows by the ranking already implied (e.g. prescription volume), do not ask to clarify."
         )
         lines.append("--- END CONTEXT ---")
         return "\n".join(lines)
@@ -221,7 +220,12 @@ class ConversationBuffer:
         len(buffer)
     """
 
-    def __init__(self, max_turns: int | None = None) -> None:
+    def __init__(
+        self,
+        max_turns: int | None = None,
+        *,
+        redis_list_key: str | None = None,
+    ) -> None:
         if max_turns is None:
             raw = (
                 os.getenv("CONVERSATION_HISTORY_TURNS")
@@ -233,9 +237,12 @@ class ConversationBuffer:
             except ValueError:
                 max_turns = _MAX_TURNS
 
-        self._max  = max(1, min(20, max_turns))
+        self._max  = max(1, min(24, max_turns))
         self._turns: deque[ConversationTurn] = deque(maxlen=self._max)
-        self._ctx  = ConversationContext(max_turns=self._max)
+        self._ctx  = ConversationContext(
+            max_turns=self._max,
+            redis_list_key=redis_list_key,
+        )
 
         # On startup, reload any turns persisted from a previous session
         self._reload_from_redis()
@@ -245,11 +252,12 @@ class ConversationBuffer:
     def append(self, question: str, sql: str, answer: str) -> None:
         """Add a completed turn. Syncs to Redis automatically."""
         excerpt = answer.strip()
-        if len(excerpt) > 600:
-            excerpt = excerpt[:597] + "..."
+        cap = max(600, _MAX_STORED_ANSWER_CHARS)
+        if len(excerpt) > cap:
+            excerpt = excerpt[: cap - 3] + "..."
         sq = sql.strip()
-        if len(sq) > 1200:
-            sq = sq[:1197] + "..."
+        if len(sq) > _MAX_STORED_SQL_CHARS:
+            sq = sq[: _MAX_STORED_SQL_CHARS - 3] + "..."
 
         self._turns.append(
             ConversationTurn(question=question, sql=sq, answer_excerpt=excerpt)
@@ -260,29 +268,42 @@ class ConversationBuffer:
     def __len__(self) -> int:
         return len(self._turns)
 
+    def last_user_question(self) -> Optional[str]:
+        """Most recent user message in this session (for follow-up expansion)."""
+        if not self._turns:
+            return None
+        return self._turns[-1].question
+
+    def last_sql(self) -> Optional[str]:
+        """SQL from the most recent completed turn (for adapting filters on follow-ups)."""
+        if not self._turns:
+            return None
+        return self._turns[-1].sql
+
     def format_for_prompt(self) -> str:
         """Format turns for LLM prompt.
 
-        Prefers Redis context block so cross-session turns are included.
-        Falls back to in-memory only format if Redis is unavailable.
-        """
-        redis_block = self._ctx.build_context_block()
-        if redis_block:
-            return redis_block
+        Prefer the in-memory deque (after ``sync_from_redis``) — it always carries
+        **answer excerpts**, which the Redis-only summary block used to omit and
+        which short follow-ups like **top 3** need.
 
-        # Fallback: in-memory only (original format)
-        if not self._turns:
-            return ""
-        lines = [
-            "--- RECENT CONVERSATION (resolve short follow-ups like 'this month', "
-            "'same for reps'; keep the same metric/tables/grain unless the user "
-            "clearly changes topic) ---",
-        ]
-        for i, t in enumerate(self._turns, 1):
-            lines.append(f"[Turn {i}] User: {t.question}")
-            lines.append(f"         SQL used:\n{t.sql}")
-            lines.append(f"         Answer excerpt: {t.answer_excerpt}")
-        return "\n".join(lines)
+        If memory is empty but Redis / fallback still has turns, use
+        ``build_context_block()`` (now includes answer snippets).
+        """
+        if self._turns:
+            lines = [
+                "--- RECENT CONVERSATION (resolve short follow-ups: 'this month', "
+                "'same for reps', **top 1 / top 3**, 'only the first two'; keep the same "
+                "metric/tables/grain unless the user clearly changes topic) ---",
+            ]
+            for i, t in enumerate(self._turns, 1):
+                lines.append(f"[Turn {i}] User: {t.question}")
+                lines.append(f"         SQL used:\n{t.sql}")
+                lines.append(f"         Answer excerpt: {t.answer_excerpt}")
+            return "\n".join(lines)
+
+        redis_block = self._ctx.build_context_block()
+        return redis_block or ""
 
     def embedding_augmentation(self, current_question: str) -> str:
         """Combine last turn with current question for better schema retrieval."""
@@ -317,6 +338,25 @@ class ConversationBuffer:
         """Wipe all context — both in-memory and Redis."""
         self._turns.clear()
         self._ctx.clear()
+
+    def sync_from_redis(self) -> None:
+        """Reload the in-memory deque from Redis (multi-worker / reconnect safety).
+
+        When Redis has no turns, the deque is left unchanged so a process that only
+        has in-memory state (Redis temporarily down) does not lose context.
+        """
+        turns = self._ctx.load()
+        if not turns:
+            return
+        self._turns.clear()
+        for t in reversed(turns):
+            self._turns.append(
+                ConversationTurn(
+                    question=t["question"],
+                    sql=t.get("sql") or "",
+                    answer_excerpt=t.get("answer", ""),
+                )
+            )
 
     # ── Internal ─────────────────────────────────────────────────────────────
 

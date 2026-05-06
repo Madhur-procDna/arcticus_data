@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 from typing import Any, Dict, Optional
 
+from redis_config import is_redis_enabled, make_redis_client
 from retry_utils import redis_retry
+
+logger = logging.getLogger(__name__)
 
 _CACHE_VERSION = "v1"
 
@@ -47,38 +51,8 @@ def _cache_key(question: str, schema: str | None) -> str:
     return f"sda:qa:{_CACHE_VERSION}:{digest}"
 
 
-def _redis_enabled() -> bool:
-    flag = (os.getenv("REDIS_ENABLED") or os.getenv("redis_enabled") or "true").lower()
-    if flag in ("0", "false", "no", "off"):
-        return False
-    host = os.getenv("REDIS_HOST") or os.getenv("redis_host")
-    return bool(host and host.strip())
-
-
 def _client():
-    if not _redis_enabled():
-        return None
-    try:
-        import redis
-    except ImportError:
-        return None
-
-    host = (os.getenv("REDIS_HOST") or os.getenv("redis_host") or "").strip()
-    port = int(os.getenv("REDIS_PORT") or os.getenv("redis_port") or "6379")
-    db = int(os.getenv("REDIS_DB") or os.getenv("redis_db") or "0")
-    password = os.getenv("REDIS_PASSWORD") or os.getenv("redis_password") or None
-    if password == "":
-        password = None
-
-    return redis.Redis(
-        host=host,
-        port=port,
-        db=db,
-        password=password,
-        decode_responses=True,
-        socket_connect_timeout=2,
-        socket_timeout=2,
-    )
+    return make_redis_client()
 
 
 # ---------------------------------------------------------------------------
@@ -116,10 +90,57 @@ def _ttl_seconds() -> int:
         return 900
 
 
+def redis_qa_cache_status() -> dict[str, Any]:
+    """
+    Connectivity + config for observability (e.g. GET /health?full=1).
+    Does not use redis_retry — reports real connection errors.
+    """
+    ttl = _ttl_seconds()
+    out: dict[str, Any] = {
+        "enabled": is_redis_enabled(),
+        "ttl_seconds": ttl,
+        "qa_cache_writes_disabled": ttl <= 0,
+    }
+    if not is_redis_enabled():
+        out["reachable"] = False
+        out["detail"] = (
+            "Redis is disabled (REDIS_ENABLED=0/false). QA cache and Redis-backed sessions are off; "
+            "set REDIS_ENABLED=true and start redis-server to enable."
+        )
+        return out
+    try:
+        import redis as redis_lib  # noqa: F401
+    except ImportError:
+        out["reachable"] = False
+        out["detail"] = "Install the redis package (pip install redis)."
+        return out
+    client = make_redis_client()
+    if client is None:
+        out["reachable"] = False
+        out["detail"] = "make_redis_client() returned None."
+        return out
+    try:
+        ok = bool(client.ping())
+        out["reachable"] = ok
+        out["detail"] = "PONG" if ok else "PING failed"
+        return out
+    except Exception as e:
+        rh = (os.getenv("REDIS_HOST") or os.getenv("redis_host") or "127.0.0.1").strip()
+        rp = (os.getenv("REDIS_PORT") or os.getenv("redis_port") or "6379").strip()
+        out["reachable"] = False
+        out["detail"] = (
+            f"Cannot connect to Redis at {rh}:{rp} ({type(e).__name__}: {e}). "
+            "Start a Redis server (e.g. `docker run -d -p 6379:6379 redis:alpine`) "
+            "or point REDIS_HOST/REDIS_PORT to your instance."
+        )
+        return out
+
+
 def get_cached_pipeline(question: str, schema: str | None = None) -> Optional[Dict[str, Any]]:
     """Return cached dict with keys sql, answer, row_count if present."""
     client = _client()
     if client is None:
+        logger.debug("QA cache GET skipped: no Redis client (disabled, missing package, or import error)")
         return None
     key = _cache_key(question, schema)
     raw = _redis_get_raw(client, key)
@@ -146,16 +167,25 @@ def set_cached_pipeline(
 ) -> None:
     client = _client()
     if client is None:
+        logger.warning(
+            "QA cache SET skipped: Redis client unavailable — install `redis`, start redis-server, "
+            "or check REDIS_HOST/REDIS_PORT (see GET /health?full=1)."
+        )
         return
     ttl = _ttl_seconds()
     if ttl <= 0:
+        logger.warning("QA cache SET skipped: REDIS_TTL_SECONDS is 0 — caching disabled.")
         return
     key = _cache_key(question, schema)
     payload = json.dumps(
         {"sql": sql, "answer": answer, "row_count": row_count},
         ensure_ascii=True,
     )
-    _redis_setex_raw(client, key, ttl, payload)
+    result = _redis_setex_raw(client, key, ttl, payload)
+    if result is None:
+        logger.warning(
+            "QA cache SET failed after retries — Redis unreachable or error (same as cache 'not working')."
+        )
 
 
 def invalidate_all_pipeline_cache() -> int:
